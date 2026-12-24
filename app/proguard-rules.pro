@@ -4,9 +4,13 @@
 -dontwarn org.apache.commons.compress.**
 -dontwarn org.tukaani.xz.**
 -dontwarn org.brotli.**
--dontwarn com.github.luben.zstd.**
+-dontwarn com.github.luben.**
+-dontwarn org.osgi.**
+-dontwarn org.jetbrains.**
+-dontwarn kotlin.**
 -dontwarn javax.naming.**
 -dontwarn java.lang.invoke.**
+-dontwarn java.lang.management.**
 
 -keep class com.usman.usfilemanagerpro.MainActivity$UpdateCheckJobService { *; }
 -keep class com.usman.usfilemanagerpro.ApkShareProvider { *; }
