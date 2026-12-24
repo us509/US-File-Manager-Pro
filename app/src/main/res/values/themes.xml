@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <style name="Theme.USFileManagerPro" parent="Theme.Material3.DayNight.NoActionBar">
-        <item name="colorPrimary">@color/accent_primary</item>
-        <item name="android:windowBackground">@color/bg_screen</item>
-        <item name="android:statusBarColor">@color/bg_header</item>
-        <item name="android:navigationBarColor">@color/bg_bottom_bar</item>
-    </style>
-</resources>
