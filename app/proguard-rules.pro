@@ -1,0 +1,4 @@
+-keepattributes *Annotation*
+-dontwarn com.usman.usfilemanagerpro.**
+-keep class com.usman.usfilemanagerpro.MainActivity$UpdateCheckJobService { *; }
+-keep class com.usman.usfilemanagerpro.ApkShareProvider { *; }
