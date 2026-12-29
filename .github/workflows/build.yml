@@ -1,40 +1,1381 @@
-name: Build US File Manager APK
-
+# US_BUILDER_WF_V19
+name: US Cloud Android Builder
 on:
-  push:
-    branches: [ main, master ]
   workflow_dispatch:
-
+    inputs:
+      app_name: { required: false, default: '' }
+      package_name: { required: false, default: '' }
+      version_name: { required: false, default: '1.0' }
+      version_code: { required: false, default: '' }
+      extra_links: { required: false, default: '' }
+      build_format: { required: false, default: 'apk' }
+      key_bundle_b64: { required: false, default: '' }
+      update_json_url: { required: false, default: '' }
+permissions:
+  contents: write
+  actions: read
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
+          distribution: temurin
           java-version: '17'
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
-
-      - name: Build Optimized Release APK
-        run: gradle assembleRelease --stacktrace
-
-      - name: Rename & Check APK Size
+      - name: Pre-Build Code Scan & Project Setup
+        env:
+          US_APP_NAME: ${{ github.event.inputs.app_name }}
+          US_PACKAGE_NAME: ${{ github.event.inputs.package_name }}
+          US_VERSION_NAME: ${{ github.event.inputs.version_name }}
+          US_VERSION_CODE: ${{ github.event.inputs.version_code }}
+          US_EXTRA_LINK: ${{ github.event.inputs.extra_links }}
+          US_BUILD_FORMAT: ${{ github.event.inputs.build_format }}
+          US_KEY_BUNDLE_B64: ${{ github.event.inputs.key_bundle_b64 }}
+          US_UPDATE_JSON_URL: ${{ github.event.inputs.update_json_url }}
         run: |
-          mkdir -p output_apk
-          cp app/build/outputs/apk/release/*.apk output_apk/US_File_Manager_v1.0.apk
-          ls -lh output_apk/US_File_Manager_v1.0.apk
-
-      - name: Upload APK Artifact
-        uses: actions/upload-artifact@v4
+          set -e
+          mkdir -p output_artifacts signkey_artifact
+          python3 - << 'PYEOF'
+          import os, re, sys, json, base64, shutil, glob, zipfile, hashlib, secrets, subprocess, urllib.request, urllib.parse
+          import xml.etree.ElementTree as ET
+          os.makedirs('output_artifacts', exist_ok=True)
+          os.makedirs('signkey_artifact', exist_ok=True)
+          app_name = os.environ.get('US_APP_NAME', '').strip()
+          pkg_name = os.environ.get('US_PACKAGE_NAME', '').strip()
+          ver_name = os.environ.get('US_VERSION_NAME', '').strip() or '1.0'
+          ver_code = os.environ.get('US_VERSION_CODE', '').strip()
+          extra_raw = os.environ.get('US_EXTRA_LINK', '').strip()
+          update_json_url = os.environ.get('US_UPDATE_JSON_URL', '').strip()
+          fmt = os.environ.get('US_BUILD_FORMAT', 'apk').strip().lower()
+          sn = re.sub(r'[^a-zA-Z0-9_-]', '_', app_name or 'US_App')
+          if not ver_code.isdigit():
+              nums = [int(x) for x in re.findall(r'\d+', ver_name)[:3]]
+              while len(nums) < 3: nums.append(0)
+              ver_code = str(max(1, nums[0]*10000 + nums[1]*100 + nums[2]))
+          def strip_comments_and_strings(code):
+              return re.sub(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|//[^\n]*|/\*.*?\*/', lambda m: '\n' * m.group(0).count('\n'), code, flags=re.S)
+          def scan_code_files():
+              errs = []
+              scanned = 0
+              skip_d = {'.git', '.github', 'build', '.gradle', 'output_artifacts', 'signkey_artifact'}
+              for r, ds, fls in os.walk('.'):
+                  ds[:] = [d for d in ds if d not in skip_d]
+                  for fn in fls:
+                      fp = os.path.join(r, fn)
+                      low = fn.lower()
+                      if low.endswith('.xml'):
+                          scanned += 1
+                          try:
+                              ET.fromstring(open(fp, 'r', encoding='utf-8', errors='ignore').read())
+                          except Exception as xe:
+                              errs.append(f'XML Error in {fp}: {xe}')
+                      elif low.endswith(('.java', '.kt', '.c', '.cpp', '.cc', '.cxx')):
+                          scanned += 1
+                          raw_c = open(fp, 'r', encoding='utf-8', errors='ignore').read()
+                          cleaned = strip_comments_and_strings(raw_c)
+                          stack = []
+                          pairs = {'{': '}', '(': ')', '[': ']'}
+                          closers = {'}': '{', ')': '(', ']': '['}
+                          for ln_no, line in enumerate(cleaned.splitlines(), 1):
+                              for ch in line:
+                                  if ch in pairs:
+                                      stack.append((ch, ln_no))
+                                  elif ch in closers:
+                                      if not stack or stack[-1][0] != closers[ch]:
+                                          errs.append(f'Syntax Error in {fp} line {ln_no}: unexpected "{ch}"')
+                                          break
+                                      stack.pop()
+                              if errs and errs[-1].startswith(f'Syntax Error in {fp}'):
+                                  break
+                          if stack and not (errs and errs[-1].startswith(f'Syntax Error in {fp}')):
+                              op, op_ln = stack[-1]
+                              errs.append(f'Syntax Error in {fp} line {op_ln}: unclosed "{op}"')
+              print(f'[US Code Scanner] Checked {scanned} source/XML file(s), found {len(errs)} error(s).')
+              if errs:
+                  for e in errs[:15]:
+                      print('  ERROR:', e)
+                  sys.exit(1)
+          scan_code_files()
+          ks = 'release.jks'
+          bb = os.environ.get('US_KEY_BUNDLE_B64', '').strip()
+          if bb:
+              b = json.loads(base64.b64decode(bb).decode('utf-8'))
+              open(ks, 'wb').write(base64.b64decode(b['keystore_b64']))
+              sp, ka, kp = b['store_pass'], b['key_alias'], b.get('key_pass') or b['store_pass']
+          else:
+              sp = 'US_' + secrets.token_hex(8)
+              ka = 'us_key'
+              kp = sp
+              subprocess.check_call(['keytool','-genkeypair','-v','-keystore',ks,'-storetype','PKCS12','-keyalg','RSA','-keysize','2048','-sigalg','SHA256withRSA','-validity','9125','-alias',ka,'-storepass',sp,'-keypass',kp,'-dname',f'CN={sn}, O=USActionsBuilder, C=PK'])
+          subprocess.check_call(['keytool','-exportcert','-keystore',ks,'-storepass',sp,'-alias',ka,'-file','cert.der'])
+          cert_sha256 = hashlib.sha256(open('cert.der','rb').read()).hexdigest().upper()
+          open('signing_meta.json', 'w').write(json.dumps({'sp':sp,'ka':ka,'kp':kp,'sha256':cert_sha256}))
+          key_json = json.dumps({'keystore_b64':base64.b64encode(open(ks,'rb').read()).decode('ascii'),'store_pass':sp,'key_alias':ka,'key_pass':kp,'app_name':app_name,'package_name':pkg_name,'version_name':ver_name,'extra_links':extra_raw,'update_json_url':update_json_url,'repo':os.environ.get('GITHUB_REPOSITORY','')})
+          open(f'signkey_artifact/{sn}_SignKey.uskey', 'w').write(key_json)
+          def merge_tree(src, dst):
+              os.makedirs(dst, exist_ok=True)
+              for r, d, fls in os.walk(src):
+                  rel = os.path.relpath(r, src)
+                  td = dst if rel == '.' else os.path.join(dst, rel)
+                  os.makedirs(td, exist_ok=True)
+                  for fn in fls: shutil.copy2(os.path.join(r, fn), os.path.join(td, fn))
+          has_gradle = os.path.exists('app/build.gradle') or os.path.exists('app/build.gradle.kts')
+          det_pkg = pkg_name or 'com.us.cloudapp'
+          comb = ''
+          if not has_gradle:
+              raw_srcs = glob.glob('*.java') + glob.glob('*.kt') + glob.glob('src/**/*.java', recursive=True) + glob.glob('src/**/*.kt', recursive=True)
+              raw_cpp = [p for ext in ('*.c','*.cpp','*.cc','*.cxx') for p in (glob.glob(ext) + glob.glob('cpp/**/' + ext, recursive=True) + glob.glob('jni/**/' + ext, recursive=True) + glob.glob('src/**/' + ext, recursive=True))]
+              raw_hdr = [p for ext in ('*.h','*.hpp') for p in (glob.glob(ext) + glob.glob('cpp/**/' + ext, recursive=True) + glob.glob('jni/**/' + ext, recursive=True) + glob.glob('src/**/' + ext, recursive=True))]
+              has_cpp = bool(raw_cpp) or os.path.exists('CMakeLists.txt') or os.path.exists('cpp/CMakeLists.txt')
+              has_web = (not raw_srcs) and (os.path.exists('index.html') or os.path.exists('www/index.html') or os.path.exists('web/index.html'))
+              if has_web:
+                  web_src_root = 'www' if os.path.exists('www/index.html') else ('web' if os.path.exists('web/index.html') else '.')
+                  os.makedirs('app/src/main/assets/www', exist_ok=True)
+                  skip_dirs = {'.git', '.github', 'app', 'output_artifacts', 'signkey_artifact', 'gradle', '.gradle'}
+                  web_exts = ('.html','.htm','.css','.js','.mjs','.json','.png','.jpg','.jpeg','.gif','.webp','.svg','.ico','.mp3','.wav','.ogg','.mp4','.webm','.woff','.woff2','.ttf','.otf','.txt','.xml')
+                  for r, d, fls in os.walk(web_src_root):
+                      d[:] = [x for x in d if x not in skip_dirs]
+                      rel = os.path.relpath(r, web_src_root)
+                      td = 'app/src/main/assets/www' if rel == '.' else os.path.join('app/src/main/assets/www', rel)
+                      for fn in fls:
+                          if fn.lower().endswith(web_exts) and fn not in ('AndroidManifest.xml', 'icon.png', 'ic_launcher.png'):
+                              os.makedirs(td, exist_ok=True)
+                              shutil.copy2(os.path.join(r, fn), os.path.join(td, fn))
+                  wpkg = pkg_name or 'com.us.webapp'
+                  web_java = (
+                      f'package {wpkg};\n'
+                      'import android.app.Activity;import android.content.Intent;import android.graphics.Color;import android.net.Uri;import android.os.Build;import android.os.Bundle;import android.view.View;import android.view.Window;import android.view.WindowInsets;import android.webkit.WebChromeClient;import android.webkit.WebSettings;import android.webkit.WebView;import android.webkit.WebViewClient;import android.widget.FrameLayout;\n'
+                      'public class MainActivity extends Activity {\n'
+                      '  private WebView wv;\n'
+                      '  protected void onCreate(Bundle b) {\n'
+                      '    requestWindowFeature(Window.FEATURE_NO_TITLE); super.onCreate(b);\n'
+                      '    FrameLayout root = new FrameLayout(this); root.setBackgroundColor(Color.BLACK);\n'
+                      '    if (Build.VERSION.SDK_INT >= 20) { root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() { public WindowInsets onApplyWindowInsets(View v, WindowInsets i) { v.setPadding(i.getSystemWindowInsetLeft(), i.getSystemWindowInsetTop(), i.getSystemWindowInsetRight(), i.getSystemWindowInsetBottom()); return i; } }); }\n'
+                      '    wv = new WebView(this); WebSettings ws = wv.getSettings(); ws.setJavaScriptEnabled(true); ws.setDomStorageEnabled(true); ws.setAllowFileAccess(true); ws.setAllowFileAccessFromFileURLs(true); ws.setAllowUniversalAccessFromFileURLs(true); ws.setMediaPlaybackRequiresUserGesture(false);\n'
+                      '    wv.setWebChromeClient(new WebChromeClient());\n'
+                      '    wv.setWebViewClient(new WebViewClient() { public boolean shouldOverrideUrlLoading(WebView view, String url) { if (url != null && (url.startsWith("tel:") || url.startsWith("mailto:") || url.startsWith("whatsapp:") || url.contains("wa.me/"))) { try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))); return true; } catch (Exception ignored) {} } return false; } });\n'
+                      '    root.addView(wv); setContentView(root); wv.loadUrl("file:///android_asset/www/index.html");\n'
+                      '  }\n'
+                      '  public void onBackPressed() { if (wv != null && wv.canGoBack()) { wv.goBack(); } else { super.onBackPressed(); } }\n'
+                      '}\n'
+                  )
+                  open('MainActivity.java', 'w', encoding='utf-8').write(web_java)
+                  raw_srcs = ['MainActivity.java']
+              if has_cpp and not raw_srcs:
+                  cpkg = pkg_name or 'com.us.nativeapp'
+                  ndk_java = (
+                      f'package {cpkg};\n'
+                      'import android.app.Activity;import android.graphics.Color;import android.os.Bundle;import android.view.Gravity;import android.widget.TextView;\n'
+                      'public class MainActivity extends Activity {\n'
+                      '  static { try { System.loadLibrary("usnative"); } catch (Throwable ignored) {} }\n'
+                      '  protected void onCreate(Bundle b) { super.onCreate(b); TextView tv = new TextView(this); tv.setGravity(Gravity.CENTER); tv.setTextColor(Color.WHITE); tv.setBackgroundColor(Color.parseColor("#0F172A")); tv.setTextSize(18); tv.setText("Native C/C++ Library Loaded"); setContentView(tv); }\n'
+                      '}\n'
+                  )
+                  open('MainActivity.java', 'w', encoding='utf-8').write(ndk_java)
+                  raw_srcs = ['MainActivity.java']
+              file_meta = []
+              for s in raw_srcs:
+                  t = open(s, 'r', encoding='utf-8', errors='ignore').read()
+                  clean_t = strip_comments_and_strings(t)
+                  m = re.search(r'^\s*package\s+([a-zA-Z0-9_.]+)', clean_t, re.M)
+                  fp = m.group(1) if m else ''
+                  imps = re.findall(r'^\s*import\s+(?:static\s+)?([a-zA-Z0-9_.*]+)', clean_t, re.M)
+                  is_main = ('class MainActivity' in clean_t or 'extends Activity' in clean_t or 'extends AppCompatActivity' in clean_t or 'android.intent.action.MAIN' in t)
+                  file_meta.append((s, t, clean_t, fp, imps, is_main))
+              for s, t, ct, fp, imps, is_main in file_meta:
+                  if is_main and fp: det_pkg = fp; break
+              else:
+                  for s, t, ct, fp, imps, is_main in file_meta:
+                      if fp: det_pkg = fp; break
+              root_prefix = '.'.join(det_pkg.split('.')[:2]) if '.' in det_pkg else det_pkg
+              selected_set = set()
+              for s, t, ct, fp, imps, is_main in file_meta:
+                  if not fp or fp == det_pkg or fp.startswith(det_pkg + '.') or (root_prefix and (fp == root_prefix or fp.startswith(root_prefix + '.'))):
+                      selected_set.add(s)
+              changed = True
+              while changed:
+                  changed = False
+                  cur_imps = [im for s, t, ct, fp, imps, _ in file_meta if s in selected_set for im in imps]
+                  for s, t, ct, fp, imps, _ in file_meta:
+                      if s not in selected_set and fp and any(im == fp or im.startswith(fp + '.') for im in cur_imps):
+                          selected_set.add(s)
+                          changed = True
+              srcs = [s for s, t, ct, fp, imps, _ in file_meta if s in selected_set] or raw_srcs
+              has_kt = any(s.endswith('.kt') for s in srcs)
+              imp_list = []
+              for s, t, ct, fp, imps, _ in file_meta:
+                  if s in srcs:
+                      comb += '\n' + t
+                      imp_list.extend(imps)
+              os.makedirs('app/src/main/res/values', exist_ok=True)
+              os.makedirs('app/src/main/assets', exist_ok=True)
+              os.makedirs('app/libs', exist_ok=True)
+              for s in srcs:
+                  t = open(s, 'r', encoding='utf-8', errors='ignore').read()
+                  m = re.search(r'^\s*package\s+([a-zA-Z0-9_.]+)', strip_comments_and_strings(t), re.M)
+                  fp = m.group(1) if m else det_pkg
+                  pdir = os.path.join('app/src/main/java', *fp.split('.'))
+                  os.makedirs(pdir, exist_ok=True)
+                  shutil.copy2(s, os.path.join(pdir, os.path.basename(s)))
+              for dname, tdir in [('res','app/src/main/res'),('assets','app/src/main/assets'),('libs','app/libs'),('jniLibs','app/src/main/jniLibs')]:
+                  if os.path.isdir(dname): merge_tree(dname, tdir)
+              open('settings.gradle', 'w').write('pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }\ndependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }\nrootProject.name = "USApp"\ninclude ":app"\n')
+              open('build.gradle', 'w').write('plugins {\n  id "com.android.application" version "8.5.2" apply false\n' + ('  id "org.jetbrains.kotlin.android" version "1.9.24" apply false\n' if has_kt else '') + '}\n')
+              open('gradle.properties', 'w').write('org.gradle.jvmargs=-Xmx2560m -XX:+UseParallelGC\nandroid.useAndroidX=true\nandroid.enableJetifier=false\nandroid.suppressUnsupportedCompileSdk=35\nkotlin.incremental=true\norg.gradle.caching=true\norg.gradle.parallel=true\norg.gradle.workers.max=4\norg.gradle.configureondemand=true\n')
+              open('app/proguard-rules.pro', 'w').write('-dontwarn **\n-ignorewarnings\n-keep public class * extends android.app.Activity\n-keep public class * extends android.app.Service\n-keep public class * extends android.app.job.JobService\n-keep public class * extends android.content.BroadcastReceiver\n-keep public class * extends android.content.ContentProvider\n-keep public class * extends android.view.View { public <init>(android.content.Context); public <init>(android.content.Context, android.util.AttributeSet); }\n-keepclassmembers class * { @android.webkit.JavascriptInterface <methods>; }\n-keepclasseswithmembernames,includedescriptorclasses class * { native <methods>; }\n')
+              app_id = pkg_name or det_pkg
+              kt_opt = '  kotlinOptions { jvmTarget = "17" }\n' if has_kt else ''
+              lib_map = [
+                  ('androidx.appcompat', 'implementation "androidx.appcompat:appcompat:1.7.0"'),
+                  ('androidx.core', 'implementation "androidx.core:core:1.13.1"'),
+                  ('com.google.android.material', 'implementation "com.google.android.material:material:1.12.0"'),
+                  ('androidx.constraintlayout', 'implementation "androidx.constraintlayout:constraintlayout:2.1.4"'),
+                  ('androidx.recyclerview', 'implementation "androidx.recyclerview:recyclerview:1.3.2"'),
+                  ('androidx.cardview', 'implementation "androidx.cardview:cardview:1.0.0"'),
+                  ('androidx.viewpager2', 'implementation "androidx.viewpager2:viewpager2:1.1.0"'),
+                  ('androidx.webkit', 'implementation "androidx.webkit:webkit:1.11.0"'),
+                  ('androidx.lifecycle', 'implementation "androidx.lifecycle:lifecycle-runtime:2.8.4"'),
+                  ('androidx.room', 'implementation "androidx.room:room-runtime:2.6.1"'),
+                  ('androidx.work', 'implementation "androidx.work:work-runtime:2.9.1"'),
+                  ('androidx.media3', 'implementation "androidx.media3:media3-exoplayer:1.4.1"'),
+                  ('okhttp3', 'implementation "com.squareup.okhttp3:okhttp:4.12.0"'),
+                  ('retrofit2', 'implementation "com.squareup.retrofit2:retrofit:2.11.0"'),
+                  ('com.google.code.gson', 'implementation "com.google.code.gson:gson:2.11.0"'),
+                  ('com.bumptech.glide', 'implementation "com.github.bumptech.glide:glide:4.16.0"'),
+                  ('com.squareup.picasso', 'implementation "com.squareup.picasso:picasso:2.8"'),
+                  ('kotlinx.coroutines', 'implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1"')
+              ]
+              extra_deps = [dep for key, dep in lib_map if any(im.startswith(key + '.') or im == key for im in imp_list)]
+              if extra_deps: extra_deps.insert(0, 'implementation platform("org.jetbrains.kotlin:kotlin-bom:1.9.24")')
+              if has_kt: extra_deps.append('implementation "org.jetbrains.kotlin:kotlin-stdlib:1.9.24"')
+              deps_body = 'implementation fileTree(dir: "libs", include: ["*.jar", "*.aar"])' + (('\n  ' + '\n  '.join(extra_deps)) if extra_deps else '')
+              ndk_dc = ''
+              ndk_ext = ''
+              if has_cpp:
+                  os.makedirs('app/src/main/cpp', exist_ok=True)
+                  cpp_names = []
+                  for cf in raw_cpp:
+                      bn = os.path.basename(cf)
+                      shutil.copy2(cf, os.path.join('app/src/main/cpp', bn))
+                      if bn not in cpp_names: cpp_names.append(bn)
+                  for hf in raw_hdr:
+                      shutil.copy2(hf, os.path.join('app/src/main/cpp', os.path.basename(hf)))
+                  if os.path.exists('CMakeLists.txt'):
+                      shutil.copy2('CMakeLists.txt', 'app/src/main/cpp/CMakeLists.txt')
+                  elif os.path.exists('cpp/CMakeLists.txt'):
+                      shutil.copy2('cpp/CMakeLists.txt', 'app/src/main/cpp/CMakeLists.txt')
+                  elif cpp_names:
+                      lib_m = re.search(r'System\.loadLibrary\(\s*"([a-zA-Z0-9_-]+)"\s*\)', comb)
+                      lib_nm = lib_m.group(1) if lib_m else 'usnative'
+                      srcs_str = ' '.join(cpp_names)
+                      open('app/src/main/cpp/CMakeLists.txt', 'w').write('cmake_minimum_required(VERSION 3.22.1)\nproject("' + lib_nm + '")\nadd_library(' + lib_nm + ' SHARED ' + srcs_str + ')\ntarget_link_options(' + lib_nm + ' PRIVATE "-Wl,-z,max-page-size=16384")\nfind_library(log-lib log)\ntarget_link_libraries(' + lib_nm + ' $' + '{log-lib} android)\n')
+                  ndk_dc = '    ndk { abiFilters "arm64-v8a", "armeabi-v7a" }\n    externalNativeBuild { cmake { arguments "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384" } }\n'
+                  ndk_ext = '  externalNativeBuild { cmake { path "src/main/cpp/CMakeLists.txt" } }\n'
+              for ic_cand in ('icon.png', 'ic_launcher.png', 'app_icon.png'):
+                  if os.path.exists(ic_cand):
+                      os.makedirs('app/src/main/res/drawable', exist_ok=True)
+                      shutil.copy2(ic_cand, 'app/src/main/res/drawable/app_icon.png')
+                      break
+              open('app/build.gradle', 'w').write('plugins {\n  id "com.android.application"\n' + ('  id "org.jetbrains.kotlin.android"\n' if has_kt else '') + f'}}\nandroid {{\n  namespace "{det_pkg}"\n  compileSdk 35\n  defaultConfig {{\n    applicationId "{app_id}"\n    minSdk 21\n    targetSdk 35\n    versionCode {ver_code}\n    versionName "{ver_name}"\n' + ndk_dc + '  }\n  buildTypes { release { minifyEnabled true; shrinkResources true; proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro" } }\n' + ndk_ext + '  packaging { resources { excludes += ["META-INF/LICENSE*", "META-INF/NOTICE*", "META-INF/*.kotlin_module", "DebugProbesKt.bin"] } }\n  androidResources { noCompress += ["tflite", "onnx", "bin", "pb", "model", "task", "dat", "lite", "gguf", "ort"] }\n  buildFeatures { aidl false; renderScript false; shaders false; buildConfig false; viewBinding false }\n  lint { checkReleaseBuilds false; abortOnError false }\n  compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }\n' + kt_opt + '}\ndependencies {\n  ' + deps_body + '\n}\n')
+              xml_an = (app_name or 'My Android App').replace('&','&amp;').replace('<','&lt;').replace('>','&gt;').replace("'", "\\'").replace('"', '\\"')
+              open('app/src/main/res/values/strings.xml', 'w').write(f'<resources><string name="app_name">{xml_an}</string></resources>\n')
+              if os.path.exists('AndroidManifest.xml') and not os.path.exists('app/src/main/AndroidManifest.xml'):
+                  shutil.copy2('AndroidManifest.xml', 'app/src/main/AndroidManifest.xml')
+          else:
+              def sync_gradle_version(g_txt, v_code, v_name):
+                  gn = len(g_txt)
+                  gm = list(g_txt)
+                  gi = 0
+                  while gi < gn:
+                      gc = g_txt[gi]
+                      gnxt = g_txt[gi + 1] if gi + 1 < gn else ''
+                      if gc == '/' and gnxt == '/':
+                          while gi < gn and g_txt[gi] != '\n': gm[gi] = ' '; gi += 1
+                          continue
+                      if gc == '/' and gnxt == '*':
+                          gm[gi] = ' '; gm[gi + 1] = ' '; gi += 2
+                          while gi < gn:
+                              if g_txt[gi] == '*' and gi + 1 < gn and g_txt[gi + 1] == '/':
+                                  gm[gi] = ' '; gm[gi + 1] = ' '; gi += 2; break
+                              if g_txt[gi] != '\n': gm[gi] = ' '
+                              gi += 1
+                          continue
+                      if gc in ('"', "'"):
+                          gq = gc
+                          if g_txt[gi:gi + 3] == gq * 3:
+                              gm[gi] = gm[gi + 1] = gm[gi + 2] = ' '; gi += 3
+                              while gi < gn:
+                                  if g_txt[gi:gi + 3] == gq * 3:
+                                      gm[gi] = gm[gi + 1] = gm[gi + 2] = ' '; gi += 3; break
+                                  if g_txt[gi] != '\n': gm[gi] = ' '
+                                  gi += 1
+                              continue
+                          gi += 1
+                          while gi < gn:
+                              gch = g_txt[gi]
+                              if gch == '\\' and gi + 1 < gn:
+                                  gm[gi] = ' '
+                                  if g_txt[gi + 1] != '\n': gm[gi + 1] = ' '
+                                  gi += 2; continue
+                              if gch == gq: gi += 1; break
+                              if gch != '\n': gm[gi] = ' '
+                              gi += 1
+                          continue
+                      gi += 1
+                  mstr = ''.join(gm)
+                  dcm = re.search(r'\bdefaultConfig\s*\{', mstr)
+                  if not dcm: return g_txt, False, False, ['WARNING: defaultConfig block not found']
+                  dc_o = dcm.end() - 1; dpth = 0; dc_c = -1
+                  for gp in range(dc_o, gn):
+                      if mstr[gp] == '{': dpth += 1
+                      elif mstr[gp] == '}':
+                          dpth -= 1
+                          if dpth == 0: dc_c = gp; break
+                  if dc_c == -1: return g_txt, False, False, ['WARNING: unclosed defaultConfig block']
+                  bs, be = dc_o + 1, dc_c
+                  d0 = [False] * (be - bs); cd = 0
+                  for gp in range(bs, be):
+                      if mstr[gp] == '{': cd += 1
+                      elif mstr[gp] == '}': cd -= 1
+                      elif cd == 0: d0[gp - bs] = True
+                  dc_m = mstr[bs:be]; dc_orig = g_txt[bs:be]
+                  edits = []; msgs = []; vc_ok = False; vn_ok = False
+                  for mm in re.finditer(r'\b(versionCode)(\s*(?:=\s*|\(\s*|\s+))(\d+)\s*(\))?', dc_m):
+                      if not d0[mm.start()]: continue
+                      if ('(' in mm.group(2)) and mm.group(4) != ')': continue
+                      old_vc = mm.group(3)
+                      edits.append((mm.start(3), mm.end(3), str(v_code)))
+                      vc_ok = True; msgs.append(f'versionCode {old_vc} -> {v_code}')
+                      if int(v_code) < int(old_vc): msgs.append(f'NOTE: new versionCode {v_code} is lower than old {old_vc}')
+                      break
+                  for mm in re.finditer(r'\b(versionName)(\s*(?:=\s*|\(\s*|\s+))(["\'])([^"\'\n]*)\3', dc_orig):
+                      if not d0[mm.start()]: continue
+                      if mstr[bs + mm.start():bs + mm.start() + 11] != 'versionName': continue
+                      old_vn = mm.group(4); qq = mm.group(3)
+                      rv = v_name.replace('\\', '\\\\').replace(qq, '\\' + qq)
+                      edits.append((mm.start(4), mm.end(4), rv))
+                      vn_ok = True; msgs.append(f'versionName "{old_vn}" -> "{v_name}"')
+                      break
+                  if not vc_ok: msgs.append('WARNING: numeric versionCode not matched in defaultConfig')
+                  if not vn_ok: msgs.append('WARNING: string versionName not matched in defaultConfig')
+                  ndc = dc_orig
+                  for es, ee, er in sorted(edits, key=lambda x: x[0], reverse=True):
+                      ndc = ndc[:es] + er + ndc[ee:]
+                  return g_txt[:bs] + ndc + g_txt[be:], vc_ok, vn_ok, msgs
+              for gf in ('app/build.gradle', 'app/build.gradle.kts'):
+                  if os.path.exists(gf):
+                      gt = open(gf, 'r', encoding='utf-8', errors='ignore').read()
+                      ngt, vc_h, vn_h, gmsgs = sync_gradle_version(gt, ver_code, ver_name)
+                      if vc_h or vn_h: open(gf, 'w', encoding='utf-8').write(ngt)
+                      print(f'[US Version Sync] {gf}: ' + '; '.join(gmsgs))
+              for s in glob.glob('app/src/main/java/**/*.java', recursive=True) + glob.glob('app/src/main/java/**/*.kt', recursive=True) + glob.glob('app/src/main/kotlin/**/*.kt', recursive=True):
+                  comb += '\n' + open(s, 'r', encoding='utf-8', errors='ignore').read()
+          code_only = strip_comments_and_strings(comb)
+          def has_api(*toks): return any(re.search(r'\b' + re.escape(x) + r'\b', code_only) for x in toks)
+          m_perms = ['<uses-permission android:name="android.permission.INTERNET"/>']
+          auto_rt = []
+          need_all_files = False
+          need_overlay = False
+          if has_api('NotificationManager', 'NotificationChannel', 'NotificationCompat', 'POST_NOTIFICATIONS'):
+              m_perms.append('<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>')
+              if det_pkg != 'com.us.ghbuilder': auto_rt.append('android.permission.POST_NOTIFICATIONS')
+          if has_api('JobService', 'JobScheduler'):
+              m_perms.append('<uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>')
+          if has_api('AudioRecord', 'MediaRecorder', 'SpeechRecognizer', 'RECORD_AUDIO'):
+              m_perms.append('<uses-permission android:name="android.permission.RECORD_AUDIO"/>')
+              auto_rt.append('android.permission.RECORD_AUDIO')
+          if has_api('CameraManager', 'CameraDevice', 'ACTION_IMAGE_CAPTURE') or 'Camera.open' in code_only or 'permission.CAMERA' in code_only:
+              m_perms.append('<uses-permission android:name="android.permission.CAMERA"/>')
+              auto_rt.append('android.permission.CAMERA')
+          if has_api('LocationManager', 'FusedLocationProviderClient', 'ACCESS_FINE_LOCATION', 'ACCESS_COARSE_LOCATION'):
+              m_perms.append('<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>')
+              m_perms.append('<uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>')
+              auto_rt.extend(['android.permission.ACCESS_FINE_LOCATION', 'android.permission.ACCESS_COARSE_LOCATION'])
+          if has_api('BluetoothAdapter', 'BluetoothManager', 'BLUETOOTH_CONNECT', 'BLUETOOTH_SCAN'):
+              m_perms.append('<uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30"/>')
+              m_perms.append('<uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30"/>')
+              m_perms.append('<uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>')
+              m_perms.append('<uses-permission android:name="android.permission.BLUETOOTH_SCAN"/>')
+              auto_rt.extend(['android.permission.BLUETOOTH_CONNECT', 'android.permission.BLUETOOTH_SCAN'])
+          if has_api('ContactsContract', 'READ_CONTACTS'):
+              m_perms.append('<uses-permission android:name="android.permission.READ_CONTACTS"/>')
+              auto_rt.append('android.permission.READ_CONTACTS')
+          if has_api('isExternalStorageManager', 'MANAGE_EXTERNAL_STORAGE'):
+              m_perms.append('<uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>')
+              if not has_api('promptPhoneStoragePermission') and det_pkg != 'com.us.ghbuilder': need_all_files = True
+          if has_api('READ_EXTERNAL_STORAGE', 'WRITE_EXTERNAL_STORAGE', 'getExternalStorageDirectory', 'MediaStore'):
+              m_perms.append('<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>')
+              m_perms.append('<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29"/>')
+              if det_pkg != 'com.us.ghbuilder':
+                  m_perms.append('<uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>')
+                  m_perms.append('<uses-permission android:name="android.permission.READ_MEDIA_AUDIO"/>')
+                  m_perms.append('<uses-permission android:name="android.permission.READ_MEDIA_VIDEO"/>')
+                  if not has_api('requestPermissions'):
+                      auto_rt.extend(['android.permission.READ_EXTERNAL_STORAGE', 'android.permission.READ_MEDIA_IMAGES', 'android.permission.READ_MEDIA_AUDIO', 'android.permission.READ_MEDIA_VIDEO'])
+          if has_api('TYPE_APPLICATION_OVERLAY', 'SYSTEM_ALERT_WINDOW', 'canDrawOverlays'):
+              m_perms.append('<uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>')
+              if not has_api('ACTION_MANAGE_OVERLAY_PERMISSION'): need_overlay = True
+          if has_api('ApkFileProvider', 'canRequestPackageInstalls', 'REQUEST_INSTALL_PACKAGES') or update_json_url.startswith(('http://', 'https://')):
+              m_perms.append('<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>')
+          if has_api('startForeground', 'FOREGROUND_SERVICE'):
+              m_perms.append('<uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>')
+          if has_api('WakeLock', 'WAKE_LOCK'):
+              m_perms.append('<uses-permission android:name="android.permission.WAKE_LOCK"/>')
+          mpath = 'app/src/main/AndroidManifest.xml'
+          if not os.path.exists(mpath):
+              prov = '<provider android:name=".ApkFileProvider" android:authorities="${applicationId}.apkprovider" android:exported="false" android:grantUriPermissions="true"/>' if has_api('ApkFileProvider') else ''
+              jserv = '<service android:name=".MainActivity$UpdateCheckJobService" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="false"/>' if has_api('UpdateCheckJobService') else ''
+              pstr = ''.join(dict.fromkeys(m_perms))
+              icon_attr = ' android:icon="@drawable/app_icon"' if os.path.exists('app/src/main/res/drawable/app_icon.png') else ''
+              open(mpath, 'w').write(f'<?xml version="1.0" encoding="utf-8"?><manifest xmlns:android="http://schemas.android.com/apk/res/android">{pstr}<application android:label="@string/app_name"{icon_attr} android:usesCleartextTraffic="true" android:theme="@android:style/Theme.Material.NoActionBar"><activity android:name=".MainActivity" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>{prov}{jserv}</application></manifest>')
+          else:
+              mtxt = open(mpath, 'r', encoding='utf-8').read()
+              add_p = ''.join([pt for pt in dict.fromkeys(m_perms) if pt.split('"')[1] not in mtxt])
+              if add_p and re.search(r'<application\b', mtxt, re.I):
+                  open(mpath, 'w', encoding='utf-8').write(re.sub(r'(<application\b)', add_p + r'\1', mtxt, count=1, flags=re.I))
+          auto_rt = list(dict.fromkeys(auto_rt))
+          if auto_rt or need_all_files or need_overlay:
+              pdir_u = 'app/src/main/java/com/us/perm'
+              os.makedirs(pdir_u, exist_ok=True)
+              rt_lit = ','.join(f'"{x}"' for x in auto_rt)
+              af_str = 'true' if need_all_files else 'false'
+              ov_str = 'true' if need_overlay else 'false'
+              perm_java = (
+                  'package com.us.perm;\n'
+                  'import android.app.*;import android.content.*;import android.content.pm.PackageManager;import android.database.Cursor;import android.net.Uri;import android.os.*;import android.provider.Settings;import java.util.*;\n'
+                  'public class USAutoPermissionProvider extends ContentProvider {\n'
+                  f'  private static final String[] RT = new String[]{{{rt_lit}}};\n'
+                  f'  private static final boolean NEED_AF = {af_str};\n'
+                  f'  private static final boolean NEED_OV = {ov_str};\n'
+                  '  private static boolean asked = false;\n'
+                  '  public boolean onCreate() {\n'
+                  '    try {\n'
+                  '      Context c = getContext(); if (c == null) return true;\n'
+                  '      Context app = c.getApplicationContext();\n'
+                  '      if (app instanceof Application) {\n'
+                  '        ((Application) app).registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {\n'
+                  '          public void onActivityResumed(final Activity a) {\n'
+                  '            if (asked || a == null || a.isFinishing()) return;\n'
+                  '            asked = true;\n'
+                  '            try {\n'
+                  '              if (Build.VERSION.SDK_INT >= 23 && RT.length > 0) {\n'
+                  '                List<String> req = new ArrayList<String>();\n'
+                  '                for (String p : RT) {\n'
+                  '                  if ("android.permission.POST_NOTIFICATIONS".equals(p) && Build.VERSION.SDK_INT < 33) continue;\n'
+                  '                  if ((p.contains("BLUETOOTH_CONNECT") || p.contains("BLUETOOTH_SCAN")) && Build.VERSION.SDK_INT < 31) continue;\n'
+                  '                  if (p.contains("READ_MEDIA_") && Build.VERSION.SDK_INT < 33) continue;\n'
+                  '                  if ("android.permission.READ_EXTERNAL_STORAGE".equals(p) && Build.VERSION.SDK_INT >= 33) continue;\n'
+                  '                  if (a.checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) req.add(p);\n'
+                  '                }\n'
+                  '                if (!req.isEmpty()) a.requestPermissions(req.toArray(new String[0]), 9812);\n'
+                  '              }\n'
+                  '              if (NEED_AF && Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {\n'
+                  '                new AlertDialog.Builder(a).setTitle("Storage Permission").setMessage("Allow All Files Access for full functionality.").setPositiveButton("Allow", new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) { try { Intent i = new Intent("android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION", Uri.parse("package:" + a.getPackageName())); a.startActivity(i); } catch (Throwable ex) {} } }).setNegativeButton("Later", null).show();\n'
+                  '              } else if (NEED_OV && Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(a)) {\n'
+                  '                new AlertDialog.Builder(a).setTitle("Overlay Permission").setMessage("Allow Display Over Other Apps for floating controls.").setPositiveButton("Allow", new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) { try { Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + a.getPackageName())); a.startActivity(i); } catch (Throwable ex) {} } }).setNegativeButton("Later", null).show();\n'
+                  '              }\n'
+                  '            } catch (Throwable ignored) {}\n'
+                  '          }\n'
+                  '          public void onActivityCreated(Activity a, Bundle b) {}\n'
+                  '          public void onActivityStarted(Activity a) {}\n'
+                  '          public void onActivityPaused(Activity a) {}\n'
+                  '          public void onActivityStopped(Activity a) {}\n'
+                  '          public void onActivitySaveInstanceState(Activity a, Bundle b) {}\n'
+                  '          public void onActivityDestroyed(Activity a) {}\n'
+                  '        });\n'
+                  '      }\n'
+                  '    } catch (Throwable ignored) {}\n'
+                  '    return true;\n  }\n'
+                  '  public Cursor query(Uri u,String[] a,String b,String[] c,String d){return null;}\n'
+                  '  public String getType(Uri u){return null;}\n'
+                  '  public Uri insert(Uri u,ContentValues v){return null;}\n'
+                  '  public int delete(Uri u,String a,String[] b){return 0;}\n'
+                  '  public int update(Uri u,ContentValues v,String a,String[] b){return 0;}\n}\n'
+              )
+              open(os.path.join(pdir_u, 'USAutoPermissionProvider.java'), 'w').write(perm_java)
+              if os.path.exists(mpath):
+                  mtxt = open(mpath, 'r', encoding='utf-8').read()
+                  if 'USAutoPermissionProvider' not in mtxt and re.search(r'</application\s*>', mtxt, re.I):
+                      pprov = '<provider android:name="com.us.perm.USAutoPermissionProvider" android:authorities="${applicationId}.usperm" android:exported="false" android:initOrder="998"/>'
+                      open(mpath, 'w', encoding='utf-8').write(re.sub(r'</application\s*>', pprov + '</application>', mtxt, count=1, flags=re.I))
+              if os.path.exists('app/proguard-rules.pro'):
+                  pg = open('app/proguard-rules.pro', 'r', encoding='utf-8', errors='ignore').read()
+                  if 'USAutoPermissionProvider' not in pg:
+                      open('app/proguard-rules.pro', 'a', encoding='utf-8').write('\n-keep public class com.us.perm.USAutoPermissionProvider { *; }\n')
+          if fmt == 'apk':
+              gdir = 'app/src/main/java/com/us/guard'
+              os.makedirs(gdir, exist_ok=True)
+              guard_java = (
+                  'package com.us.guard;\n'
+                  'import android.content.*;import android.content.pm.*;import android.database.Cursor;import android.net.Uri;import android.os.*;import java.security.MessageDigest;\n'
+                  'public class USSignatureGuardProvider extends ContentProvider {\n'
+                  f'  private static final String EXP = "{cert_sha256}";\n'
+                  '  public boolean onCreate() {\n'
+                  '    try {\n'
+                  '      Context c = getContext(); if (c == null) return true;\n'
+                  '      PackageManager pm = c.getPackageManager(); String p = c.getPackageName();\n'
+                  '      Signature[] sigs = null;\n'
+                  '      if (Build.VERSION.SDK_INT >= 28) { PackageInfo pi = pm.getPackageInfo(p, PackageManager.GET_SIGNING_CERTIFICATES); if (pi.signingInfo != null) sigs = pi.signingInfo.getApkContentsSigners(); }\n'
+                  '      else { PackageInfo pi = pm.getPackageInfo(p, PackageManager.GET_SIGNATURES); sigs = pi.signatures; }\n'
+                  '      boolean ok = false;\n'
+                  '      if (sigs != null) { for (Signature s : sigs) { byte[] d = MessageDigest.getInstance("SHA-256").digest(s.toByteArray()); StringBuilder sb = new StringBuilder(); for (byte b : d) sb.append(String.format(java.util.Locale.US, "%02X", b)); if (EXP.equals(sb.toString())) { ok = true; break; } } }\n'
+                  '      if (!ok) { android.os.Process.killProcess(android.os.Process.myPid()); System.exit(1); }\n'
+                  '    } catch (Throwable t) { android.os.Process.killProcess(android.os.Process.myPid()); System.exit(1); }\n'
+                  '    return true;\n  }\n'
+                  '  public Cursor query(Uri u,String[] a,String b,String[] c,String d){return null;}\n'
+                  '  public String getType(Uri u){return null;}\n'
+                  '  public Uri insert(Uri u,ContentValues v){return null;}\n'
+                  '  public int delete(Uri u,String a,String[] b){return 0;}\n'
+                  '  public int update(Uri u,ContentValues v,String a,String[] b){return 0;}\n}\n'
+              )
+              open(os.path.join(gdir, 'USSignatureGuardProvider.java'), 'w').write(guard_java)
+              if os.path.exists(mpath):
+                  mtxt = open(mpath, 'r', encoding='utf-8').read()
+                  if 'USSignatureGuardProvider' not in mtxt and re.search(r'</application\s*>', mtxt, re.I):
+                      gprov = '<provider android:name="com.us.guard.USSignatureGuardProvider" android:authorities="${applicationId}.usguard" android:exported="false" android:initOrder="999"/>'
+                      open(mpath, 'w', encoding='utf-8').write(re.sub(r'</application\s*>', gprov + '</application>', mtxt, count=1, flags=re.I))
+              if os.path.exists('app/proguard-rules.pro'):
+                  pg = open('app/proguard-rules.pro', 'r', encoding='utf-8', errors='ignore').read()
+                  if 'USSignatureGuardProvider' not in pg:
+                      open('app/proguard-rules.pro', 'a', encoding='utf-8').write('\n-keep public class com.us.guard.USSignatureGuardProvider { *; }\n')
+          if update_json_url.startswith(('http://', 'https://')):
+              udir = 'app/src/main/java/com/us/updater'
+              os.makedirs(udir, exist_ok=True)
+              u_esc = update_json_url.replace('\\', '\\\\').replace('"', '\\"')
+              upd_java = (
+                  'package com.us.updater;\n'
+                  'import android.app.*;\n'
+                  'import android.content.*;\n'
+                  'import android.content.pm.*;\n'
+                  'import android.database.Cursor;\n'
+                  'import android.graphics.Color;\n'
+                  'import android.net.Uri;\n'
+                  'import android.os.*;\n'
+                  'import android.provider.Settings;\n'
+                  'import android.view.View;\n'
+                  'import android.view.accessibility.AccessibilityEvent;\n'
+                  'import android.view.accessibility.AccessibilityNodeInfo;\n'
+                  'import android.widget.*;\n'
+                  'import org.json.JSONObject;\n'
+                  'import java.io.*;\n'
+                  'import java.lang.ref.WeakReference;\n'
+                  'import java.net.*;\n'
+                  'import java.nio.charset.StandardCharsets;\n'
+                  'import java.util.Locale;\n'
+                  'public class USAutoUpdaterProvider extends ContentProvider {\n'
+                  '  private static final String VERSION_JSON_URL = "' + u_esc + '";\n'
+                  '  private static final String PREFS_NAME = "us_updater_prefs";\n'
+                  '  private static final long REOPEN_DELAY_MS = 1500L;\n'
+                  '  private static final long REOPEN_DEBOUNCE_MS = 2500L;\n'
+                  '  private static final long OFFLINE_RETRY_MS = 15000L;\n'
+                  '  private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());\n'
+                  '  private static WeakReference<Activity> currentActRef = new WeakReference<Activity>(null);\n'
+                  '  private static WeakReference<Activity> dialogActRef = new WeakReference<Activity>(null);\n'
+                  '  private static WeakReference<AlertDialog> activeDialogRef = new WeakReference<AlertDialog>(null);\n'
+                  '  private static volatile int startedCount = 0;\n'
+                  '  private static volatile boolean pendingFreshCheck = false;\n'
+                  '  private static volatile boolean checkedEverOk = false;\n'
+                  '  private static volatile boolean checkScheduled = false;\n'
+                  '  private static volatile boolean checkInFlight = false;\n'
+                  '  private static volatile long lastCheckMs = 0L;\n'
+                  '  private static volatile long dismissedVerCode = -1L;\n'
+                  '  private static volatile int dismissedNoticeHash = 0;\n'
+                  '  private static volatile boolean dialogShowing = false;\n'
+                  '  private static volatile int activeDialogKind = 0;\n'
+                  '  private static volatile String activeDialogKey = "";\n'
+                  '  private static volatile int dialogSeq = 0;\n'
+                  '  private static volatile boolean downloading = false;\n'
+                  '  private static volatile boolean pendingInstallReady = false;\n'
+                  '  private static volatile long pendReadyCode = 0L;\n'
+                  '  private static volatile String pendReadyVer = "";\n'
+                  '  private static volatile boolean pendReadyForce = false;\n'
+                  '  private static volatile String pendingApkUrl = "";\n'
+                  '  private static volatile String pendingVerName = "";\n'
+                  '  private static volatile long pendingApkCode = 0L;\n'
+                  '  private static volatile boolean pendingApkForce = false;\n'
+                  '  private static volatile String lastFetchedJson = "";\n'
+                  '  private static volatile int pendKind = 0;\n'
+                  '  private static volatile String pendTitle = "";\n'
+                  '  private static volatile String pendMsg = "";\n'
+                  '  private static volatile String pendBtn = "";\n'
+                  '  private static volatile String pendBtnUrl = "";\n'
+                  '  private static volatile long pendCode = 0L;\n'
+                  '  private static volatile long pendMinCode = 0L;\n'
+                  '  private static volatile String pendCurVer = "";\n'
+                  '  private static volatile String pendNewVer = "";\n'
+                  '  private static volatile String pendLog = "";\n'
+                  '  private static volatile String pendApk = "";\n'
+                  '  private static volatile boolean pendForce = false;\n'
+                  '  private static volatile int pendNoticeHash = 0;\n'
+                  '  public boolean onCreate() {\n'
+                  '    try {\n'
+                  '      if (VERSION_JSON_URL.isEmpty()) return true;\n'
+                  '      Context c = getContext(); if (c == null) return true;\n'
+                  '      Context app = c.getApplicationContext();\n'
+                  '      if (app instanceof Application) {\n'
+                  '        ((Application) app).registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {\n'
+                  '          public void onActivityStarted(Activity a) {\n'
+                  '            if (startedCount == 0) {\n'
+                  '              pendingFreshCheck = true;\n'
+                  '            }\n'
+                  '            startedCount++;\n'
+                  '          }\n'
+                  '          public void onActivityResumed(final Activity a) {\n'
+                  '            if (!isAlive(a)) return;\n'
+                  '            currentActRef = new WeakReference<Activity>(a);\n'
+                  '            if (pendingInstallReady && !downloading && !isDialogOpen()) {\n'
+                  '              pendingInstallReady = false;\n'
+                  '              pendingFreshCheck = false;\n'
+                  '              if (isValidApk(updFile(a.getApplicationContext()))) {\n'
+                  '                showReadyToInstallDialog(a, pendReadyCode, pendReadyVer, pendReadyForce); return;\n'
+                  '              }\n'
+                  '            }\n'
+                  '            if (!pendingApkUrl.isEmpty() && !downloading) {\n'
+                  '              if (Build.VERSION.SDK_INT < 26 || a.getPackageManager().canRequestPackageInstalls()) {\n'
+                  '                String u = pendingApkUrl; String v = pendingVerName; long oc = pendingApkCode; boolean fc = pendingApkForce;\n'
+                  '                pendingApkUrl = ""; pendingVerName = ""; pendingApkCode = 0L; pendingApkForce = false;\n'
+                  '                pendingFreshCheck = false;\n'
+                  '                startDownload(a, oc, u, v, fc); return;\n'
+                  '              }\n'
+                  '            }\n'
+                  '            long now = System.currentTimeMillis();\n'
+                  '            final Context appCtx = a.getApplicationContext();\n'
+                  '            if (pendingFreshCheck) {\n'
+                  '              pendingFreshCheck = false;\n'
+                  '              if (!downloading && !checkInFlight && !checkScheduled && (lastCheckMs == 0L || (now - lastCheckMs) >= REOPEN_DEBOUNCE_MS)) {\n'
+                  '                scheduleCheck(appCtx, a, REOPEN_DELAY_MS);\n'
+                  '              }\n'
+                  '              if (pendKind > 0 && !downloading && !isDialogOpen()) {\n'
+                  '                dispatchPendingDialog(a);\n'
+                  '              }\n'
+                  '              return;\n'
+                  '            }\n'
+                  '            if (pendKind > 0 && !downloading && !isDialogOpen()) {\n'
+                  '              dispatchPendingDialog(a);\n'
+                  '              return;\n'
+                  '            }\n'
+                  '            if (!checkedEverOk && !downloading && !checkInFlight && !checkScheduled && !isDialogOpen()) {\n'
+                  '              if (lastCheckMs == 0L || (now - lastCheckMs) >= OFFLINE_RETRY_MS) {\n'
+                  '                scheduleCheck(appCtx, a, REOPEN_DELAY_MS);\n'
+                  '              }\n'
+                  '            }\n'
+                  '          }\n'
+                  '          public void onActivityStopped(Activity a) {\n'
+                  '            if (startedCount > 0) startedCount--;\n'
+                  '          }\n'
+                  '          public void onActivityCreated(Activity a, Bundle b) {}\n'
+                  '          public void onActivityPaused(Activity a) {}\n'
+                  '          public void onActivitySaveInstanceState(Activity a, Bundle b) {}\n'
+                  '          public void onActivityDestroyed(Activity a) {}\n'
+                  '        });\n'
+                  '      }\n'
+                  '    } catch (Throwable ignored) {}\n'
+                  '    return true;\n'
+                  '  }\n'
+                  '  private static void scheduleCheck(final Context appCtx, final Activity fallbackAct, long delayMs) {\n'
+                  '    if (downloading || checkInFlight || checkScheduled) return;\n'
+                  '    checkScheduled = true;\n'
+                  '    lastCheckMs = System.currentTimeMillis();\n'
+                  '    MAIN_HANDLER.postDelayed(new Runnable() {\n'
+                  '      public void run() {\n'
+                  '        checkScheduled = false;\n'
+                  '        if (downloading || checkInFlight) return;\n'
+                  '        checkInFlight = true;\n'
+                  '        checkUpdate(appCtx, fallbackAct);\n'
+                  '      }\n'
+                  '    }, delayMs);\n'
+                  '  }\n'
+                  '  private static boolean isAlive(Activity a) { return a != null && !a.isFinishing() && (Build.VERSION.SDK_INT < 17 || !a.isDestroyed()); }\n'
+                  '  private static Activity pickAlive(Activity fallback) {\n'
+                  '    Activity cur = currentActRef.get();\n'
+                  '    if (isAlive(cur)) return cur;\n'
+                  '    return isAlive(fallback) ? fallback : null;\n'
+                  '  }\n'
+                  '  private static boolean isDialogOpen() {\n'
+                  '    AlertDialog d = activeDialogRef.get();\n'
+                  '    return dialogShowing && isAlive(dialogActRef.get()) && (d == null || d.isShowing());\n'
+                  '  }\n'
+                  '  private static void dismissActiveDialog() {\n'
+                  '    try {\n'
+                  '      AlertDialog d = activeDialogRef.get();\n'
+                  '      activeDialogRef = new WeakReference<AlertDialog>(null);\n'
+                  '      dialogShowing = false; activeDialogKind = 0; activeDialogKey = "";\n'
+                  '      dialogSeq++;\n'
+                  '      if (d != null && d.isShowing()) d.dismiss();\n'
+                  '    } catch (Throwable ignored) { dialogShowing = false; activeDialogKind = 0; activeDialogKey = ""; }\n'
+                  '  }\n'
+                  '  private static void clearDialogStateOnErr() {\n'
+                  '    dialogShowing = false; activeDialogKind = 0; activeDialogKey = "";\n'
+                  '    activeDialogRef = new WeakReference<AlertDialog>(null);\n'
+                  '  }\n'
+                  '  private static void closeApp(Activity act) {\n'
+                  '    try { if (act == null) return; if (Build.VERSION.SDK_INT >= 16) act.finishAffinity(); else act.finish(); } catch (Throwable ignored) { try { act.finish(); } catch (Throwable ig2) {} }\n'
+                  '  }\n'
+                  '  private static void openLinkSafely(Activity act, String url) {\n'
+                  '    try {\n'
+                  '      if (url == null) return;\n'
+                  '      String u = url.trim();\n'
+                  '      if (!(u.startsWith("https://") || u.startsWith("http://"))) return;\n'
+                  '      Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(u));\n'
+                  '      i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);\n'
+                  '      act.startActivity(i);\n'
+                  '    } catch (Throwable t) {\n'
+                  '      try { Toast.makeText(act, "Could not open link: " + t.getMessage(), Toast.LENGTH_SHORT).show(); } catch (Throwable ignored) {}\n'
+                  '    }\n'
+                  '  }\n'
+                  '  private static boolean isHttpUrl(String u) {\n'
+                  '    if (u == null) return false;\n'
+                  '    String t = u.trim();\n'
+                  '    return t.startsWith("https://") || t.startsWith("http://");\n'
+                  '  }\n'
+                  '  private static View safeDecor(AlertDialog dlg) {\n'
+                  '    try { return (dlg != null && dlg.getWindow() != null) ? dlg.getWindow().getDecorView() : null; } catch (Throwable t) { return null; }\n'
+                  '  }\n'
+                  '  private static void focusAndSpeak(final Activity act, final View target, final String text) {\n'
+                  '    try {\n'
+                  '      if (target == null) return;\n'
+                  '      target.postDelayed(new Runnable() {\n'
+                  '        public void run() {\n'
+                  '          try {\n'
+                  '            if (!isAlive(act)) return;\n'
+                  '            target.setFocusable(true);\n'
+                  '            target.requestFocus();\n'
+                  '            target.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED);\n'
+                  '            if (Build.VERSION.SDK_INT >= 21) target.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null);\n'
+                  '            if (text != null && !text.isEmpty() && Build.VERSION.SDK_INT >= 16) target.announceForAccessibility(text);\n'
+                  '          } catch (Throwable ignored) {}\n'
+                  '        }\n'
+                  '      }, 150L);\n'
+                  '    } catch (Throwable ignored) {}\n'
+                  '  }\n'
+                  '  private static void speakOnly(View target, String text) {\n'
+                  '    try {\n'
+                  '      if (target != null && text != null && !text.isEmpty() && Build.VERSION.SDK_INT >= 16) {\n'
+                  '        target.announceForAccessibility(text);\n'
+                  '      }\n'
+                  '    } catch (Throwable ignored) {}\n'
+                  '  }\n'
+                  '  private static long curVerCode(Context ctx) {\n'
+                  '    try { PackageInfo pi = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0); return Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode; } catch (Throwable t) { return 0L; }\n'
+                  '  }\n'
+                  '  private static String curVerName(Context ctx) {\n'
+                  '    try { PackageInfo pi = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0); if (pi != null && pi.versionName != null && !pi.versionName.trim().isEmpty()) return pi.versionName.trim(); } catch (Throwable ignored) {}\n'
+                  '    return "1.0";\n'
+                  '  }\n'
+                  '  private static boolean isValidApk(File f) {\n'
+                  '    if (f == null || !f.exists() || f.length() < 1024L) return false;\n'
+                  '    FileInputStream fis = null;\n'
+                  '    try { fis = new FileInputStream(f); byte[] h = new byte[4]; int r = fis.read(h); return r == 4 && h[0] == 0x50 && h[1] == 0x4B && h[2] == 0x03 && h[3] == 0x04; }\n'
+                  '    catch (Throwable t) { return false; }\n'
+                  '    finally { if (fis != null) { try { fis.close(); } catch (Throwable ignored) {} } }\n'
+                  '  }\n'
+                  '  private static void dispatchPendingDialog(Activity a) {\n'
+                  '    int k = pendKind;\n'
+                  '    if (k == 0 || !isAlive(a) || isDialogOpen() || downloading) return;\n'
+                  '    if (k == 1) {\n'
+                  '      showLockDialog(a, 1, "App Blocked", pendMsg, pendBtn, pendBtnUrl, true);\n'
+                  '    } else if (k == 2) {\n'
+                  '      showLockDialog(a, 2, "Maintenance", pendMsg, "", "", false);\n'
+                  '    } else if (k == 3) {\n'
+                  '      showMinVersionDialog(a, pendCode, pendMinCode, pendCurVer, pendNewVer, pendLog, pendApk);\n'
+                  '    } else if (k == 4) {\n'
+                  '      if (pendCode == dismissedVerCode) { pendKind = 0; maybeShowStoredNotice(a); return; }\n'
+                  '      showDialog(a, pendCode, pendCurVer, pendNewVer, pendLog, pendApk, pendForce);\n'
+                  '    } else if (k == 5) {\n'
+                  '      if (pendNoticeHash == dismissedNoticeHash) { pendKind = 0; return; }\n'
+                  '      showNoticeDialog(a, pendTitle, pendMsg, pendBtn, pendBtnUrl, pendNoticeHash);\n'
+                  '    }\n'
+                  '  }\n'
+                  '  private static void maybeShowStoredNotice(Activity act) {\n'
+                  '    try {\n'
+                  '      if (!isAlive(act) || isDialogOpen() || downloading) return;\n'
+                  '      String raw = lastFetchedJson;\n'
+                  '      if (raw == null || raw.isEmpty()) return;\n'
+                  '      JSONObject obj = new JSONObject(raw);\n'
+                  '      if (!obj.optBoolean("noticeOn", false)) return;\n'
+                  '      String nt = obj.optString("noticeTitle", "Notice").trim(); if (nt.isEmpty()) nt = "Notice";\n'
+                  '      String nm = obj.optString("noticeMsg", "").trim();\n'
+                  '      String nb = obj.optString("noticeBtn", "").trim();\n'
+                  '      String nu = obj.optString("noticeUrl", "").trim();\n'
+                  '      if (nm.isEmpty()) return;\n'
+                  '      int nh = (nt + "|" + nm + "|" + nb + "|" + nu).hashCode();\n'
+                  '      int saved = act.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getInt("last_notice_hash", 0);\n'
+                  '      if (nh == saved || nh == dismissedNoticeHash) return;\n'
+                  '      pendKind = 5; pendTitle = nt; pendMsg = nm; pendBtn = nb; pendBtnUrl = nu; pendNoticeHash = nh;\n'
+                  '      showNoticeDialog(act, nt, nm, nb, nu, nh);\n'
+                  '    } catch (Throwable ignored) {}\n'
+                  '  }\n'
+                  '  private static void checkUpdate(final Context appCtx, final Activity fallbackAct) {\n'
+                  '    new Thread(new Runnable() {\n'
+                  '      public void run() {\n'
+                  '        HttpURLConnection conn = null; BufferedReader br = null;\n'
+                  '        try {\n'
+                  '          String sep = VERSION_JSON_URL.contains("?") ? "&" : "?";\n'
+                  '          conn = (HttpURLConnection) new URL(VERSION_JSON_URL + sep + "t=" + System.currentTimeMillis()).openConnection();\n'
+                  '          conn.setRequestMethod("GET"); conn.setUseCaches(false); conn.setInstanceFollowRedirects(true);\n'
+                  '          conn.setConnectTimeout(12000); conn.setReadTimeout(15000);\n'
+                  '          conn.setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0");\n'
+                  '          conn.setRequestProperty("Pragma", "no-cache");\n'
+                  '          conn.setRequestProperty("User-Agent", "USAutoUpdater/1.0");\n'
+                  '          int code = conn.getResponseCode();\n'
+                  '          if (code < 200 || code >= 300) return;\n'
+                  '          br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8));\n'
+                  '          StringBuilder sb = new StringBuilder(); String ln;\n'
+                  '          while ((ln = br.readLine()) != null) sb.append(ln).append("\\n");\n'
+                  '          final String raw = sb.toString().replace("\\uFEFF", "").trim();\n'
+                  '          if (!raw.startsWith("{")) return;\n'
+                  '          JSONObject obj = new JSONObject(raw);\n'
+                  '          lastFetchedJson = raw;\n'
+                  '          checkedEverOk = true;\n'
+                  '          final boolean blocked = obj.optBoolean("blocked", false);\n'
+                  '          final String blockMsgRaw = obj.optString("blockMsg", "This app has been temporarily blocked.").trim();\n'
+                  '          final String bm = blockMsgRaw.isEmpty() ? "This app has been temporarily blocked." : blockMsgRaw;\n'
+                  '          final String blockBtn = obj.optString("blockBtn", "").trim();\n'
+                  '          final String blockUrl = obj.optString("blockUrl", "").trim();\n'
+                  '          final boolean maint = obj.optBoolean("maintenance", false);\n'
+                  '          final String maintMsgRaw = obj.optString("maintenanceMsg", "App is under maintenance. Please try again later.").trim();\n'
+                  '          final String mm = maintMsgRaw.isEmpty() ? "App is under maintenance. Please try again later." : maintMsgRaw;\n'
+                  '          final long minCode = obj.optLong("minVersionCode", 0L);\n'
+                  '          final long onlineCode = obj.optLong("versionCode", 0L);\n'
+                  '          final String apkUrl = obj.optString("apkUrl", "").trim();\n'
+                  '          final String newName = obj.optString("versionName", String.valueOf(onlineCode)).trim();\n'
+                  '          final String changelog = obj.optString("changelog", "New improvements and bug fixes.").trim();\n'
+                  '          final boolean force = obj.optBoolean("force", false);\n'
+                  '          final boolean noticeOn = obj.optBoolean("noticeOn", false);\n'
+                  '          final String noticeTitleRaw = obj.optString("noticeTitle", "Notice").trim();\n'
+                  '          final String noticeTitle = noticeTitleRaw.isEmpty() ? "Notice" : noticeTitleRaw;\n'
+                  '          final String noticeMsg = obj.optString("noticeMsg", "").trim();\n'
+                  '          final String noticeBtn = obj.optString("noticeBtn", "").trim();\n'
+                  '          final String noticeUrl = obj.optString("noticeUrl", "").trim();\n'
+                  '          final long curCode = curVerCode(appCtx); final String curName = curVerName(appCtx);\n'
+                  '          if (!blocked && !maint && (minCode <= 0L || curCode >= minCode) && onlineCode <= curCode) {\n'
+                  '            try { File old = updFile(appCtx); if (old.exists()) old.delete(); } catch (Throwable ignored) {}\n'
+                  '          }\n'
+                  '          MAIN_HANDLER.post(new Runnable() {\n'
+                  '            public void run() {\n'
+                  '              if (downloading) return;\n'
+                  '              Activity t = pickAlive(fallbackAct);\n'
+                  '              if (blocked) {\n'
+                  '                pendKind = 1; pendMsg = bm; pendBtn = blockBtn; pendBtnUrl = blockUrl;\n'
+                  '                if (t != null) showLockDialog(t, 1, "App Blocked", bm, blockBtn, blockUrl, true);\n'
+                  '                return;\n'
+                  '              }\n'
+                  '              if (maint) {\n'
+                  '                pendKind = 2; pendMsg = mm; pendBtn = ""; pendBtnUrl = "";\n'
+                  '                if (t != null) showLockDialog(t, 2, "Maintenance", mm, "", "", false);\n'
+                  '                return;\n'
+                  '              }\n'
+                  '              if (minCode > 0L && curCode < minCode) {\n'
+                  '                pendKind = 3; pendCode = onlineCode; pendMinCode = minCode; pendCurVer = curName; pendNewVer = newName; pendLog = changelog; pendApk = apkUrl;\n'
+                  '                if (t != null) showMinVersionDialog(t, onlineCode, minCode, curName, newName, changelog, apkUrl);\n'
+                  '                return;\n'
+                  '              }\n'
+                  '              if (onlineCode > curCode && onlineCode != dismissedVerCode && isHttpUrl(apkUrl)) {\n'
+                  '                pendKind = 4; pendCode = onlineCode; pendCurVer = curName; pendNewVer = newName; pendLog = changelog; pendApk = apkUrl; pendForce = force;\n'
+                  '                if (t != null) showDialog(t, onlineCode, curName, newName, changelog, apkUrl, force);\n'
+                  '                return;\n'
+                  '              }\n'
+                  '              if (noticeOn && !noticeMsg.isEmpty()) {\n'
+                  '                int nh = (noticeTitle + "|" + noticeMsg + "|" + noticeBtn + "|" + noticeUrl).hashCode();\n'
+                  '                int savedHash = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getInt("last_notice_hash", 0);\n'
+                  '                if (nh != savedHash && nh != dismissedNoticeHash) {\n'
+                  '                  pendKind = 5; pendTitle = noticeTitle; pendMsg = noticeMsg; pendBtn = noticeBtn; pendBtnUrl = noticeUrl; pendNoticeHash = nh;\n'
+                  '                  if (t != null) showNoticeDialog(t, noticeTitle, noticeMsg, noticeBtn, noticeUrl, nh);\n'
+                  '                  return;\n'
+                  '                }\n'
+                  '              }\n'
+                  '              pendKind = 0;\n'
+                  '              if (isDialogOpen() && activeDialogKind >= 1 && activeDialogKind <= 5) {\n'
+                  '                dismissActiveDialog();\n'
+                  '              }\n'
+                  '            }\n'
+                  '          });\n'
+                  '        } catch (Throwable ignored) {} finally {\n'
+                  '          checkInFlight = false;\n'
+                  '          if (br != null) { try { br.close(); } catch (Throwable ignored) {} }\n'
+                  '          if (conn != null) { try { conn.disconnect(); } catch (Throwable ignored) {} }\n'
+                  '        }\n'
+                  '      }\n'
+                  '    }).start();\n'
+                  '  }\n'
+                  '  private static void showLockDialog(final Activity act, final int kind, final String title, final String msg, final String btnText, final String btnUrl, boolean isBlock) {\n'
+                  '    try {\n'
+                  '      if (!isAlive(act) || downloading) return;\n'
+                  '      final String key = title + "|" + msg + "|" + btnText + "|" + btnUrl + "|" + isBlock;\n'
+                  '      if (isDialogOpen() && activeDialogKind == kind && activeDialogKey.equals(key)) return;\n'
+                  '      if (isDialogOpen()) dismissActiveDialog();\n'
+                  '      AlertDialog.Builder b = new AlertDialog.Builder(act).setTitle(title).setMessage(msg).setCancelable(false)\n'
+                  '        .setPositiveButton("Exit", new DialogInterface.OnClickListener() {\n'
+                  '          public void onClick(DialogInterface d, int w) { pendKind = 0; closeApp(act); }\n'
+                  '        });\n'
+                  '      final boolean hasLink = (isBlock && isHttpUrl(btnUrl));\n'
+                  '      final String linkLabel = (btnText == null || btnText.trim().isEmpty()) ? "Open Link" : btnText.trim();\n'
+                  '      if (hasLink) {\n'
+                  '        b.setNeutralButton(linkLabel, null);\n'
+                  '      }\n'
+                  '      AlertDialog dlg = b.create(); dlg.setCanceledOnTouchOutside(false);\n'
+                  '      final int myTok = ++dialogSeq;\n'
+                  '      dlg.setOnDismissListener(new DialogInterface.OnDismissListener() { public void onDismiss(DialogInterface d) { if (dialogSeq == myTok) clearDialogStateOnErr(); } });\n'
+                  '      dialogShowing = true; activeDialogKind = kind; activeDialogKey = key;\n'
+                  '      dialogActRef = new WeakReference<Activity>(act); activeDialogRef = new WeakReference<AlertDialog>(dlg);\n'
+                  '      dlg.show();\n'
+                  '      if (hasLink) {\n'
+                  '        Button nb = dlg.getButton(DialogInterface.BUTTON_NEUTRAL);\n'
+                  '        if (nb != null) nb.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { openLinkSafely(act, btnUrl); } });\n'
+                  '      }\n'
+                  '      Button pb = dlg.getButton(DialogInterface.BUTTON_POSITIVE);\n'
+                  '      focusAndSpeak(act, pb != null ? pb : safeDecor(dlg), title + ". " + msg);\n'
+                  '    } catch (Throwable ignored) { clearDialogStateOnErr(); }\n'
+                  '  }\n'
+                  '  private static void showMinVersionDialog(final Activity act, final long onlineCode, long minCode, String curN, final String newN, String log, final String apkUrl) {\n'
+                  '    try {\n'
+                  '      if (!isAlive(act) || downloading) return;\n'
+                  '      final String key = minCode + "|" + onlineCode + "|" + apkUrl + "|" + newN + "|" + log;\n'
+                  '      if (isDialogOpen() && activeDialogKind == 3 && activeDialogKey.equals(key)) return;\n'
+                  '      if (isDialogOpen()) dismissActiveDialog();\n'
+                  '      final boolean canUpdate = isHttpUrl(apkUrl);\n'
+                  '      String msg = "This version (v" + curN + ") is no longer supported.\\n"\n'
+                  '        + (canUpdate ? ("Please update to v" + newN + " to continue.\\n\\nWhat\'s New:\\n" + log) : "Please install the latest version to continue.");\n'
+                  '      AlertDialog.Builder b = new AlertDialog.Builder(act).setTitle("Update Required").setMessage(msg).setCancelable(false)\n'
+                  '        .setNegativeButton("Exit", new DialogInterface.OnClickListener() {\n'
+                  '          public void onClick(DialogInterface d, int w) { pendKind = 0; closeApp(act); }\n'
+                  '        });\n'
+                  '      if (canUpdate) b.setPositiveButton("Update", null);\n'
+                  '      AlertDialog dlg = b.create(); dlg.setCanceledOnTouchOutside(false);\n'
+                  '      final int myTok = ++dialogSeq;\n'
+                  '      dlg.setOnDismissListener(new DialogInterface.OnDismissListener() { public void onDismiss(DialogInterface d) { if (dialogSeq == myTok) clearDialogStateOnErr(); } });\n'
+                  '      dialogShowing = true; activeDialogKind = 3; activeDialogKey = key;\n'
+                  '      dialogActRef = new WeakReference<Activity>(act); activeDialogRef = new WeakReference<AlertDialog>(dlg);\n'
+                  '      dlg.show();\n'
+                  '      Button targetBtn = null;\n'
+                  '      if (canUpdate) {\n'
+                  '        Button pos = dlg.getButton(DialogInterface.BUTTON_POSITIVE);\n'
+                  '        targetBtn = pos;\n'
+                  '        if (pos != null) pos.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { onUpdateTap(act, onlineCode, apkUrl, newN, true); } });\n'
+                  '      } else {\n'
+                  '        targetBtn = dlg.getButton(DialogInterface.BUTTON_NEGATIVE);\n'
+                  '      }\n'
+                  '      focusAndSpeak(act, targetBtn != null ? targetBtn : safeDecor(dlg), "Update required. Version " + curN + " is no longer supported.");\n'
+                  '    } catch (Throwable ignored) { clearDialogStateOnErr(); }\n'
+                  '  }\n'
+                  '  private static void showNoticeDialog(final Activity act, final String title, final String msg, final String btnText, final String btnUrl, final int noticeHash) {\n'
+                  '    try {\n'
+                  '      if (!isAlive(act) || downloading) return;\n'
+                  '      final String key = String.valueOf(noticeHash);\n'
+                  '      if (isDialogOpen() && activeDialogKind == 5 && activeDialogKey.equals(key)) return;\n'
+                  '      if (isDialogOpen()) dismissActiveDialog();\n'
+                  '      final boolean hasLink = isHttpUrl(btnUrl);\n'
+                  '      final String linkLabel = (btnText == null || btnText.trim().isEmpty()) ? "Open Link" : btnText.trim();\n'
+                  '      AlertDialog.Builder b = new AlertDialog.Builder(act).setTitle(title).setMessage(msg).setCancelable(false)\n'
+                  '        .setPositiveButton("OK", new DialogInterface.OnClickListener() {\n'
+                  '          public void onClick(DialogInterface d, int w) {\n'
+                  '            pendKind = 0; dismissedNoticeHash = noticeHash;\n'
+                  '            try { act.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putInt("last_notice_hash", noticeHash).apply(); } catch (Throwable ignored) {}\n'
+                  '          }\n'
+                  '        });\n'
+                  '      if (hasLink) {\n'
+                  '        b.setNeutralButton(linkLabel, new DialogInterface.OnClickListener() {\n'
+                  '          public void onClick(DialogInterface d, int w) {\n'
+                  '            pendKind = 0; dismissedNoticeHash = noticeHash;\n'
+                  '            try { act.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putInt("last_notice_hash", noticeHash).apply(); } catch (Throwable ignored) {}\n'
+                  '            openLinkSafely(act, btnUrl);\n'
+                  '          }\n'
+                  '        });\n'
+                  '      }\n'
+                  '      AlertDialog dlg = b.create(); dlg.setCanceledOnTouchOutside(false);\n'
+                  '      final int myTok = ++dialogSeq;\n'
+                  '      dlg.setOnDismissListener(new DialogInterface.OnDismissListener() { public void onDismiss(DialogInterface d) { if (dialogSeq == myTok) clearDialogStateOnErr(); } });\n'
+                  '      dialogShowing = true; activeDialogKind = 5; activeDialogKey = key;\n'
+                  '      dialogActRef = new WeakReference<Activity>(act); activeDialogRef = new WeakReference<AlertDialog>(dlg);\n'
+                  '      dlg.show();\n'
+                  '      Button pb = dlg.getButton(DialogInterface.BUTTON_POSITIVE);\n'
+                  '      focusAndSpeak(act, pb != null ? pb : safeDecor(dlg), title + ". " + msg);\n'
+                  '    } catch (Throwable ignored) { clearDialogStateOnErr(); }\n'
+                  '  }\n'
+                  '  private static void showDialog(final Activity act, final long onlineCode, String curN, final String newN, String log, final String apkUrl, final boolean force) {\n'
+                  '    try {\n'
+                  '      if (!isAlive(act) || downloading) return;\n'
+                  '      final String key = onlineCode + "|" + newN + "|" + apkUrl + "|" + force + "|" + log;\n'
+                  '      if (isDialogOpen() && activeDialogKind == 4 && activeDialogKey.equals(key)) return;\n'
+                  '      if (isDialogOpen()) dismissActiveDialog();\n'
+                  '      String msg = "Current Version: v" + curN + "\\nNew Version: v" + newN + "\\n\\nWhat\'s New:\\n" + log;\n'
+                  '      AlertDialog.Builder b = new AlertDialog.Builder(act).setTitle("Update Available!").setMessage(msg).setCancelable(false)\n'
+                  '        .setPositiveButton("Update", new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) { onUpdateTap(act, onlineCode, apkUrl, newN, force); } });\n'
+                  '      if (!force) b.setNegativeButton("Later", new DialogInterface.OnClickListener() {\n'
+                  '        public void onClick(DialogInterface d, int w) {\n'
+                  '          pendKind = 0; dismissedVerCode = onlineCode;\n'
+                  '          MAIN_HANDLER.postDelayed(new Runnable() { public void run() { Activity t = pickAlive(act); if (t != null) maybeShowStoredNotice(t); } }, 350L);\n'
+                  '        }\n'
+                  '      });\n'
+                  '      AlertDialog dlg = b.create(); dlg.setCanceledOnTouchOutside(false);\n'
+                  '      final int myTok = ++dialogSeq;\n'
+                  '      dlg.setOnDismissListener(new DialogInterface.OnDismissListener() { public void onDismiss(DialogInterface d) { if (dialogSeq == myTok) clearDialogStateOnErr(); } });\n'
+                  '      dialogShowing = true; activeDialogKind = 4; activeDialogKey = key;\n'
+                  '      dialogActRef = new WeakReference<Activity>(act); activeDialogRef = new WeakReference<AlertDialog>(dlg);\n'
+                  '      dlg.show();\n'
+                  '      Button pos = dlg.getButton(DialogInterface.BUTTON_POSITIVE);\n'
+                  '      if (force && pos != null) {\n'
+                  '        pos.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { onUpdateTap(act, onlineCode, apkUrl, newN, force); } });\n'
+                  '      }\n'
+                  '      focusAndSpeak(act, pos != null ? pos : safeDecor(dlg), "Update available. Version " + newN + ". " + log);\n'
+                  '    } catch (Throwable ignored) { clearDialogStateOnErr(); }\n'
+                  '  }\n'
+                  '  private static void onUpdateTap(Activity act, long onlineCode, String apkUrl, String newN, boolean force) {\n'
+                  '    try {\n'
+                  '      Activity target = pickAlive(act); if (target == null) return;\n'
+                  '      if (Build.VERSION.SDK_INT >= 26 && !target.getPackageManager().canRequestPackageInstalls()) {\n'
+                  '        pendingApkUrl = apkUrl; pendingVerName = newN; pendingApkCode = onlineCode; pendingApkForce = force;\n'
+                  '        Toast.makeText(target, "Allow Install unknown apps to update this app.", Toast.LENGTH_LONG).show();\n'
+                  '        target.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + target.getPackageName())));\n'
+                  '        return;\n'
+                  '      }\n'
+                  '      startDownload(target, onlineCode, apkUrl, newN, force);\n'
+                  '    } catch (Throwable t) { Toast.makeText(act, "Could not start update: " + t.getMessage(), Toast.LENGTH_LONG).show(); }\n'
+                  '  }\n'
+                  '  private static File updFile(Context ctx) {\n'
+                  '    File base = ctx.getExternalCacheDir(); if (base == null) base = ctx.getCacheDir();\n'
+                  '    File dir = new File(base, "apk_install"); if (!dir.exists()) dir.mkdirs();\n'
+                  '    return new File(dir, "update.apk");\n'
+                  '  }\n'
+                  '  private static void showReadyToInstallDialog(final Activity act, final long onlineCode, final String newN, final boolean force) {\n'
+                  '    try {\n'
+                  '      if (!isAlive(act)) {\n'
+                  '        pendReadyCode = onlineCode; pendReadyVer = newN; pendReadyForce = force; pendingInstallReady = true; return;\n'
+                  '      }\n'
+                  '      if (isDialogOpen()) dismissActiveDialog();\n'
+                  '      pendKind = 0;\n'
+                  '      int pad = Math.round(18 * act.getResources().getDisplayMetrics().density);\n'
+                  '      LinearLayout box = new LinearLayout(act); box.setOrientation(LinearLayout.VERTICAL);\n'
+                  '      box.setPadding(pad, pad, pad, pad / 2); box.setBackgroundColor(Color.parseColor("#0F172A"));\n'
+                  '      TextView tvReady = new TextView(act);\n'
+                  '      tvReady.setText("Update v" + newN + " downloaded (100%) and ready to install.\\n\\nTap \\"Install / Update\\" to finish updating.");\n'
+                  '      tvReady.setTextColor(Color.parseColor("#E2E8F0")); tvReady.setTextSize(15);\n'
+                  '      tvReady.setFocusable(true); tvReady.setContentDescription("Update download ready, 100 percent. Version " + newN + ". Tap Install Update button to install.");\n'
+                  '      box.addView(tvReady);\n'
+                  '      AlertDialog.Builder b = new AlertDialog.Builder(act).setTitle("Update Ready!").setView(box).setCancelable(false)\n'
+                  '        .setPositiveButton("Install / Update", new DialogInterface.OnClickListener() {\n'
+                  '          public void onClick(DialogInterface d, int w) {\n'
+                  '            Activity t = pickAlive(act); if (t != null) openInstaller(t);\n'
+                  '          }\n'
+                  '        });\n'
+                  '      if (!force) {\n'
+                  '        b.setNegativeButton("Later", new DialogInterface.OnClickListener() {\n'
+                  '          public void onClick(DialogInterface d, int w) { dismissedVerCode = onlineCode; }\n'
+                  '        });\n'
+                  '      }\n'
+                  '      final AlertDialog readyDlg = b.create(); readyDlg.setCanceledOnTouchOutside(false);\n'
+                  '      final int myTok = ++dialogSeq;\n'
+                  '      readyDlg.setOnDismissListener(new DialogInterface.OnDismissListener() { public void onDismiss(DialogInterface d) { if (dialogSeq == myTok) clearDialogStateOnErr(); } });\n'
+                  '      dialogShowing = true; activeDialogKind = 6; activeDialogKey = String.valueOf(onlineCode);\n'
+                  '      dialogActRef = new WeakReference<Activity>(act); activeDialogRef = new WeakReference<AlertDialog>(readyDlg);\n'
+                  '      readyDlg.show();\n'
+                  '      Button posBtn = readyDlg.getButton(DialogInterface.BUTTON_POSITIVE);\n'
+                  '      if (force && posBtn != null) {\n'
+                  '        posBtn.setOnClickListener(new View.OnClickListener() {\n'
+                  '          public void onClick(View v) {\n'
+                  '            Activity t = pickAlive(act); if (t != null) openInstaller(t);\n'
+                  '          }\n'
+                  '        });\n'
+                  '      }\n'
+                  '      focusAndSpeak(act, posBtn != null ? posBtn : tvReady, "Update download ready, 100 percent. Tap Install Update to install version " + newN + ".");\n'
+                  '    } catch (Throwable t) {\n'
+                  '      clearDialogStateOnErr();\n'
+                  '      Activity tAct = pickAlive(act); if (tAct != null) openInstaller(tAct);\n'
+                  '    }\n'
+                  '  }\n'
+                  '  private static void startDownload(final Activity act, final long onlineCode, final String apkUrl, final String newN, final boolean force) {\n'
+                  '    if (downloading || !isAlive(act)) return;\n'
+                  '    if (isDialogOpen()) dismissActiveDialog();\n'
+                  '    downloading = true;\n'
+                  '    final Context appCtx = act.getApplicationContext();\n'
+                  '    final boolean[] canceled = new boolean[]{false};\n'
+                  '    int pad = Math.round(18 * act.getResources().getDisplayMetrics().density);\n'
+                  '    LinearLayout box = new LinearLayout(act); box.setOrientation(LinearLayout.VERTICAL);\n'
+                  '    box.setPadding(pad, pad, pad, pad / 2); box.setBackgroundColor(Color.parseColor("#0F172A"));\n'
+                  '    final TextView tvPct = new TextView(act); tvPct.setText("0% - Downloading v" + newN);\n'
+                  '    tvPct.setTextColor(Color.parseColor("#38BDF8")); tvPct.setTextSize(17);\n'
+                  '    tvPct.setFocusable(true); tvPct.setFocusableInTouchMode(true);\n'
+                  '    tvPct.setContentDescription("Downloading update version " + newN + ", 0 percent");\n'
+                  '    box.addView(tvPct);\n'
+                  '    final ProgressBar pb = new ProgressBar(act, null, android.R.attr.progressBarStyleHorizontal);\n'
+                  '    pb.setMax(100); pb.setProgress(0);\n'
+                  '    LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);\n'
+                  '    plp.topMargin = Math.round(12 * act.getResources().getDisplayMetrics().density); box.addView(pb, plp);\n'
+                  '    final TextView tvMsg = new TextView(act); tvMsg.setText("Preparing download...");\n'
+                  '    tvMsg.setTextColor(Color.parseColor("#E2E8F0")); tvMsg.setTextSize(13);\n'
+                  '    tvMsg.setPadding(0, Math.round(8 * act.getResources().getDisplayMetrics().density), 0, 0); box.addView(tvMsg);\n'
+                  '    final AlertDialog dlg = new AlertDialog.Builder(act).setTitle("Downloading Update").setView(box).setCancelable(false)\n'
+                  '      .setNegativeButton("Cancel", new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) { canceled[0] = true; } }).create();\n'
+                  '    dlg.setCanceledOnTouchOutside(false);\n'
+                  '    final int myTok = ++dialogSeq;\n'
+                  '    dlg.setOnDismissListener(new DialogInterface.OnDismissListener() { public void onDismiss(DialogInterface d) { if (dialogSeq == myTok) clearDialogStateOnErr(); } });\n'
+                  '    dialogShowing = true; activeDialogKind = 7; activeDialogKey = String.valueOf(onlineCode);\n'
+                  '    dialogActRef = new WeakReference<Activity>(act); activeDialogRef = new WeakReference<AlertDialog>(dlg);\n'
+                  '    try { dlg.show(); } catch (Throwable t) { downloading = false; clearDialogStateOnErr(); return; }\n'
+                  '    focusAndSpeak(act, tvPct, "Update download started, 0 percent");\n'
+                  '    final int[] lastAnnStep = new int[]{0};\n'
+                  '    final int[] lastAnnMb = new int[]{0};\n'
+                  '    new Thread(new Runnable() {\n'
+                  '      public void run() {\n'
+                  '        File outFile = updFile(appCtx); HttpURLConnection conn = null; InputStream is = null; FileOutputStream fos = null;\n'
+                  '        try {\n'
+                  '          if (outFile.exists()) outFile.delete();\n'
+                  '          String curUrl = apkUrl; int code = 0;\n'
+                  '          for (int hop = 0; hop < 8; hop++) {\n'
+                  '            conn = (HttpURLConnection) new URL(curUrl).openConnection();\n'
+                  '            conn.setRequestMethod("GET"); conn.setUseCaches(false); conn.setInstanceFollowRedirects(false);\n'
+                  '            conn.setConnectTimeout(15000); conn.setReadTimeout(30000);\n'
+                  '            conn.setRequestProperty("Accept-Encoding", "identity"); conn.setRequestProperty("User-Agent", "USAutoUpdater/1.0");\n'
+                  '            code = conn.getResponseCode();\n'
+                  '            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {\n'
+                  '              String loc = conn.getHeaderField("Location"); conn.disconnect(); conn = null;\n'
+                  '              if (loc == null || loc.trim().isEmpty()) throw new Exception("Empty redirect");\n'
+                  '              curUrl = new URL(new URL(curUrl), loc.trim()).toString(); continue;\n'
+                  '            }\n'
+                  '            break;\n'
+                  '          }\n'
+                  '          if (conn == null || code < 200 || code >= 300) throw new Exception("HTTP " + code);\n'
+                  '          long tot = -1L;\n'
+                  '          try { String cl = conn.getHeaderField("Content-Length"); if (cl != null && !cl.trim().isEmpty()) tot = Long.parseLong(cl.trim()); } catch (Throwable ignored) {}\n'
+                  '          if (tot <= 0L) tot = conn.getContentLength();\n'
+                  '          final long totalBytes = tot;\n'
+                  '          is = conn.getInputStream(); fos = new FileOutputStream(outFile);\n'
+                  '          byte[] buf = new byte[32768]; long done = 0L; long lastUi = 0L; int n;\n'
+                  '          while ((n = is.read(buf)) != -1) {\n'
+                  '            if (canceled[0]) throw new Exception("Canceled");\n'
+                  '            fos.write(buf, 0, n); done += n;\n'
+                  '            long now = System.currentTimeMillis();\n'
+                  '            int liveStep = (totalBytes > 0L) ? (((int) Math.min(99L, (done * 100L) / totalBytes)) / 5) * 5 : 0;\n'
+                  '            int liveMb = (totalBytes <= 0L) ? (int) (done / 1048576L) : 0;\n'
+                  '            boolean hitStep = (totalBytes > 0L && liveStep >= lastAnnStep[0] + 5 && liveStep < 100);\n'
+                  '            boolean hitMb = (totalBytes <= 0L && liveMb >= lastAnnMb[0] + 1);\n'
+                  '            if (hitStep || hitMb || now - lastUi >= 200L) {\n'
+                  '              lastUi = now; final long dNow = done;\n'
+                  '              final boolean doSpeakStep = hitStep; final int stepNow = liveStep;\n'
+                  '              final boolean doSpeakMb = hitMb; final int mbNow = liveMb;\n'
+                  '              if (hitStep) lastAnnStep[0] = liveStep;\n'
+                  '              if (hitMb) lastAnnMb[0] = liveMb;\n'
+                  '              MAIN_HANDLER.post(new Runnable() { public void run() {\n'
+                  '                if (!isAlive(act)) return;\n'
+                  '                if (totalBytes > 0L) {\n'
+                  '                  int pct = (int) Math.min(99L, (dNow * 100L) / totalBytes);\n'
+                  '                  pb.setIndeterminate(false); pb.setProgress(pct);\n'
+                  '                  String szLine = String.format(Locale.US, "v%s - %.2f / %.2f MB", newN, dNow / 1048576.0, totalBytes / 1048576.0);\n'
+                  '                  tvPct.setText(pct + "% - Downloading...");\n'
+                  '                  tvPct.setContentDescription("Downloading update " + pct + " percent, " + szLine);\n'
+                  '                  tvMsg.setText(szLine);\n'
+                  '                  if (doSpeakStep) speakOnly(tvPct, stepNow + " percent");\n'
+                  '                } else {\n'
+                  '                  pb.setIndeterminate(true);\n'
+                  '                  String szLine = String.format(Locale.US, "v%s - %.2f MB downloaded", newN, dNow / 1048576.0);\n'
+                  '                  tvPct.setText("Downloading...");\n'
+                  '                  tvPct.setContentDescription(szLine);\n'
+                  '                  tvMsg.setText(szLine);\n'
+                  '                  if (doSpeakMb) speakOnly(tvPct, mbNow + " MB downloaded");\n'
+                  '                }\n'
+                  '              }});\n'
+                  '            }\n'
+                  '          }\n'
+                  '          fos.flush(); fos.close(); fos = null; is.close(); is = null; conn.disconnect(); conn = null;\n'
+                  '          if (totalBytes > 0L && done != totalBytes) throw new Exception("Incomplete APK download");\n'
+                  '          if (!isValidApk(outFile)) throw new Exception("Downloaded file is not a valid APK");\n'
+                  '          MAIN_HANDLER.post(new Runnable() { public void run() {\n'
+                  '            downloading = false;\n'
+                  '            try {\n'
+                  '              if (isAlive(act)) {\n'
+                  '                pb.setIndeterminate(false); pb.setProgress(100);\n'
+                  '                tvPct.setText("100% - Download Complete");\n'
+                  '                tvMsg.setText("Update ready to install");\n'
+                  '              }\n'
+                  '            } catch (Throwable ignored) {}\n'
+                  '            try { if (dlg.isShowing() && isAlive(act)) dlg.dismiss(); } catch (Throwable ignored) {}\n'
+                  '            clearDialogStateOnErr();\n'
+                  '            Activity target = pickAlive(act);\n'
+                  '            if (target != null) {\n'
+                  '              showReadyToInstallDialog(target, onlineCode, newN, force);\n'
+                  '            } else {\n'
+                  '              pendReadyCode = onlineCode; pendReadyVer = newN; pendReadyForce = force; pendingInstallReady = true;\n'
+                  '              Toast.makeText(appCtx, "Update download ready! Open app to install.", Toast.LENGTH_LONG).show();\n'
+                  '            }\n'
+                  '          }});\n'
+                  '        } catch (final Throwable err) {\n'
+                  '          if (outFile.exists()) { try { outFile.delete(); } catch (Throwable ignored) {} }\n'
+                  '          final boolean wasC = canceled[0];\n'
+                  '          MAIN_HANDLER.post(new Runnable() { public void run() {\n'
+                  '            downloading = false;\n'
+                  '            try { if (dlg.isShowing() && isAlive(act)) dlg.dismiss(); } catch (Throwable ignored) {}\n'
+                  '            clearDialogStateOnErr();\n'
+                  '            if (!wasC) Toast.makeText(appCtx, "Update download failed: " + err.getMessage(), Toast.LENGTH_LONG).show();\n'
+                  '            if (force && (pendKind == 3 || pendKind == 4)) { Activity t = pickAlive(act); if (t != null) dispatchPendingDialog(t); }\n'
+                  '          }});\n'
+                  '        } finally {\n'
+                  '          if (fos != null) { try { fos.close(); } catch (Throwable ignored) {} }\n'
+                  '          if (is != null) { try { is.close(); } catch (Throwable ignored) {} }\n'
+                  '          if (conn != null) { try { conn.disconnect(); } catch (Throwable ignored) {} }\n'
+                  '        }\n'
+                  '      }\n'
+                  '    }).start();\n'
+                  '  }\n'
+                  '  private static void openInstaller(Activity act) {\n'
+                  '    try {\n'
+                  '      Uri uri = Uri.parse("content://" + act.getPackageName() + ".usupdater/update.apk");\n'
+                  '      Intent i = new Intent(Intent.ACTION_VIEW);\n'
+                  '      i.setDataAndType(uri, "application/vnd.android.package-archive");\n'
+                  '      i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);\n'
+                  '      act.startActivity(i);\n'
+                  '    } catch (Throwable t) { Toast.makeText(act, "Could not open installer: " + t.getMessage(), Toast.LENGTH_LONG).show(); }\n'
+                  '  }\n'
+                  '  public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {\n'
+                  '    Context ctx = getContext();\n'
+                  '    if (ctx == null || uri == null || !"/update.apk".equals(uri.getPath())) throw new FileNotFoundException("Invalid update URI");\n'
+                  '    File f = updFile(ctx);\n'
+                  '    if (!f.exists() || !f.isFile()) throw new FileNotFoundException("update.apk not found");\n'
+                  '    return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY);\n'
+                  '  }\n'
+                  '  public Cursor query(Uri u, String[] a, String b, String[] c, String d) { return null; }\n'
+                  '  public String getType(Uri u) { return "application/vnd.android.package-archive"; }\n'
+                  '  public Uri insert(Uri u, ContentValues v) { return null; }\n'
+                  '  public int delete(Uri u, String a, String[] b) { return 0; }\n'
+                  '  public int update(Uri u, ContentValues v, String a, String[] b) { return 0; }\n'
+                  '}\n'
+              )
+              open(os.path.join(udir, 'USAutoUpdaterProvider.java'), 'w', encoding='utf-8').write(upd_java)
+              mf_ok = False
+              if os.path.exists(mpath):
+                  mtxt = open(mpath, 'r', encoding='utf-8').read()
+                  if 'USAutoUpdaterProvider' in mtxt:
+                      mf_ok = True
+                  elif re.search(r'</application\s*>', mtxt, re.I):
+                      uprov = '<provider android:name="com.us.updater.USAutoUpdaterProvider" android:authorities="${applicationId}.usupdater" android:exported="false" android:grantUriPermissions="true" android:initOrder="997"/>'
+                      open(mpath, 'w', encoding='utf-8').write(re.sub(r'</application\s*>', uprov + '</application>', mtxt, count=1, flags=re.I))
+                      mf_ok = True
+              if os.path.exists('app/proguard-rules.pro'):
+                  pg = open('app/proguard-rules.pro', 'r', encoding='utf-8', errors='ignore').read()
+                  if 'USAutoUpdaterProvider' not in pg:
+                      open('app/proguard-rules.pro', 'a', encoding='utf-8').write('\n-keep public class com.us.updater.USAutoUpdaterProvider { *; }\n')
+              if mf_ok:
+                  print(f'[US Auto-Updater V19] Injected USAutoUpdaterProvider for {update_json_url}')
+              else:
+                  print('[US Auto-Updater WARNING] AndroidManifest.xml </application> not found; provider tag skipped')
+          if extra_raw:
+              os.makedirs('app/src/main/assets', exist_ok=True)
+              os.makedirs('app/libs', exist_ok=True)
+              os.makedirs('app/src/main/jniLibs/arm64-v8a', exist_ok=True)
+              for idx, u in enumerate([x.strip() for x in re.split(r'[,\n]+', extra_raw) if x.strip()], 1):
+                  fn = u.split('?')[0].rstrip('/').split('/')[-1] or f'extra_{idx}.bin'
+                  p = f'/tmp/ex_{idx}_{fn}'
+                  req_u = urllib.request.Request(u, headers={'User-Agent': 'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36'})
+                  with urllib.request.urlopen(req_u, timeout=120) as resp_u, open(p, 'wb') as out_u: shutil.copyfileobj(resp_u, out_u)
+                  if fn.lower().endswith('.zip') or zipfile.is_zipfile(p):
+                      ed = f'/tmp/exz_{idx}'
+                      shutil.rmtree(ed, ignore_errors=True)
+                      with zipfile.ZipFile(p, 'r') as zf: zf.extractall(ed)
+                      for r, d, fls in os.walk(ed):
+                          rel_r = os.path.relpath(r, ed).replace('\\', '/')
+                          parts_r = rel_r.split('/')
+                          if 'res' in parts_r:
+                              sub_res = '/'.join(parts_r[parts_r.index('res')+1:])
+                              t_res = os.path.join('app/src/main/res', sub_res) if sub_res else 'app/src/main/res'
+                              os.makedirs(t_res, exist_ok=True)
+                              for x in fls:
+                                  if not x.startswith('.'): shutil.copy2(os.path.join(r, x), os.path.join(t_res, x))
+                              continue
+                          for x in fls:
+                              if x.startswith('.'): continue
+                              fp = os.path.join(r, x)
+                              if x.lower().endswith(('.jar', '.aar')): shutil.copy2(fp, os.path.join('app/libs', x))
+                              elif x.lower().endswith('.so'):
+                                  abi = next((ab for ab in ('arm64-v8a','armeabi-v7a','x86_64','x86') if ab in parts_r), 'arm64-v8a')
+                                  os.makedirs(os.path.join('app/src/main/jniLibs', abi), exist_ok=True)
+                                  shutil.copy2(fp, os.path.join('app/src/main/jniLibs', abi, x))
+                              else: shutil.copy2(fp, os.path.join('app/src/main/assets', x))
+                      shutil.rmtree(ed, ignore_errors=True)
+                  elif fn.lower().endswith(('.jar', '.aar')): shutil.copy2(p, os.path.join('app/libs', fn))
+                  elif fn.lower().endswith('.so'): shutil.copy2(p, os.path.join('app/src/main/jniLibs/arm64-v8a', fn))
+                  else: shutil.copy2(p, os.path.join('app/src/main/assets', fn))
+          PYEOF
+      - name: Compile Android Package
+        env:
+          US_BUILD_FORMAT: ${{ github.event.inputs.build_format }}
+        run: |
+          set -e
+          echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
+          if [ -f ./gradlew ]; then chmod +x ./gradlew; GCMD="./gradlew"; else GCMD="gradle"; fi
+          if [ "${US_BUILD_FORMAT:-apk}" = "aab" ]; then
+            $GCMD bundleRelease --build-cache --parallel -x test
+          else
+            $GCMD assembleRelease --build-cache --parallel -x test
+          fi
+      - name: Sign & Publish Release
+        env:
+          US_BUILD_FORMAT: ${{ github.event.inputs.build_format }}
+          US_APP_NAME: ${{ github.event.inputs.app_name }}
+          US_VERSION_NAME: ${{ github.event.inputs.version_name }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          python3 - << 'PYEOF'
+          import os, re, glob, json, shutil, subprocess, urllib.request, urllib.parse
+          fmt = os.environ.get('US_BUILD_FORMAT', 'apk').strip().lower()
+          app_name = os.environ.get('US_APP_NAME', '').strip() or 'US_App'
+          ver_name = os.environ.get('US_VERSION_NAME', '').strip() or '1.0'
+          sn = re.sub(r'[^a-zA-Z0-9_-]', '_', app_name)
+          sv = re.sub(r'[^a-zA-Z0-9._-]', '_', ver_name)
+          meta = json.loads(open('signing_meta.json').read())
+          ks, sp, ka, kp = 'release.jks', meta['sp'], meta['ka'], meta['kp']
+          if fmt == 'aab':
+              aabs = sorted(glob.glob('app/build/outputs/bundle/**/*.aab', recursive=True), key=lambda p: (0 if 'release' in p else 1))
+              out_pkg = f'output_artifacts/{sn}_v{sv}.aab'
+              shutil.copy2(aabs[0], out_pkg)
+              subprocess.check_call(['jarsigner','-verbose','-sigalg','SHA256withRSA','-digestalg','SHA-256','-keystore',ks,'-storepass',sp,'-keypass',kp,out_pkg,ka])
+          else:
+              apks = sorted(glob.glob('app/build/outputs/apk/**/*.apk', recursive=True), key=lambda p: (0 if 'release' in p else 1))
+              out_pkg = f'output_artifacts/{sn}_v{sv}.apk'
+              bt = sorted([d for d in glob.glob(os.path.join(os.environ['ANDROID_SDK_ROOT'],'build-tools','*')) if os.path.isfile(os.path.join(d,'zipalign')) and os.path.isfile(os.path.join(d,'apksigner'))])[-1]
+              subprocess.check_call([os.path.join(bt,'zipalign'),'-f','-p','4',apks[0],'aligned.apk'])
+              subprocess.check_call([os.path.join(bt,'apksigner'),'sign','--v1-signing-enabled','true','--v2-signing-enabled','true','--v3-signing-enabled','true','--ks',ks,'--ks-key-alias',ka,'--ks-pass','pass:'+sp,'--key-pass','pass:'+kp,'--out',out_pkg,'aligned.apk'])
+          gh_tok = os.environ.get('GITHUB_TOKEN', '')
+          repo_slug = os.environ.get('GITHUB_REPOSITORY', '')
+          run_id = os.environ.get('GITHUB_RUN_ID', '')
+          if gh_tok and repo_slug and run_id and os.path.exists(out_pkg):
+              try:
+                  tag = f'build-{run_id}'
+                  pkg_fn = os.path.basename(out_pkg)
+                  hdrs = {'Authorization': f'Bearer {gh_tok}', 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json'}
+                  req = urllib.request.Request(f'https://api.github.com/repos/{repo_slug}/releases', data=json.dumps({'tag_name': tag, 'name': f'{app_name} v{ver_name} (#{run_id})', 'draft': False, 'prerelease': False}).encode('utf-8'), headers=hdrs, method='POST')
+                  rel_obj = json.loads(urllib.request.urlopen(req, timeout=45).read().decode('utf-8'))
+                  up_url = rel_obj['upload_url'].split('{')[0] + '?name=' + urllib.parse.quote(pkg_fn)
+                  up_req = urllib.request.Request(up_url, data=open(out_pkg, 'rb').read(), headers={'Authorization': f'Bearer {gh_tok}', 'Content-Type': 'application/octet-stream'}, method='POST')
+                  urllib.request.urlopen(up_req, timeout=180).read()
+              except Exception as ex:
+                  print('Release publish note:', ex)
+          PYEOF
+      - uses: actions/upload-artifact@v4
         with:
-          name: US_File_Manager_v1.0
-          path: output_apk/US_File_Manager_v1.0.apk
+          name: us-sign-key
+          path: signkey_artifact/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: us-build-output
+          path: output_artifacts/*
+      - name: Auto-Clean Repo Files
+        if: success()
+        continue-on-error: true
+        run: |
+          python3 - << 'PYEOF'
+          import os, subprocess
+          items = [x for x in os.listdir('.') if x not in ('.git', '.github')]
+          if items:
+              subprocess.run(['git', 'config', 'user.name', 'US Master Panel'], check=False)
+              subprocess.run(['git', 'config', 'user.email', 'bot@usmasterpanel.local'], check=False)
+              for it in items:
+                  subprocess.run(['git', 'rm', '-rf', '--ignore-unmatch', it], check=False)
+              st = subprocess.check_output(['git', 'status', '--porcelain']).decode('utf-8').strip()
+              if st:
+                  subprocess.run(['git', 'commit', '-m', 'Auto-clean repo files after successful build'], check=False)
+                  subprocess.run(['git', 'push', 'origin', 'HEAD'], check=False)
+          PYEOF
